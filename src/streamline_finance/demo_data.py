@@ -40,7 +40,9 @@ def make_demo_transactions() -> tuple[Transaction, ...]:
                     person=person,
                     occurred_on=date(year, month_number, day),
                     category=Category(macro, micro),
-                    source_kind=SourceKind.CREDIT_CARD,
+                    source_kind=(
+                        SourceKind.BANK_ACCOUNT if index % 2 == 0 else SourceKind.CREDIT_CARD
+                    ),
                 )
             )
     rows.extend(

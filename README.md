@@ -20,6 +20,8 @@ A interface Streamlit e o painel de despesas são documentados no [manual da Spr
 
 O roteiro de aceite e recuperação do v0 está no [handoff da Sprint 6](docs/handoffs/sprint-06/handoff.md).
 
+Importação de faturas e as duas visões do painel: [manual da Sprint 7](docs/manual/sprint-07-invoices.md) e [conciliação da Sprint 8](docs/manual/sprint-08-reconciliation.md). Status de desenvolvimento em [docs/handoffs/sprint-08/handoff.md](docs/handoffs/sprint-08/handoff.md).
+
 ## Configuração do OpenCode
 
 Este repositório inclui configuração e exemplos do OpenCode em `.opencode/`:

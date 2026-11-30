@@ -67,6 +67,24 @@ def test_category_catalog_requires_confirmation_and_rejects_normalized_duplicate
     assert client.get("/categories").json()["categories"] == [{"macro": "Casa", "micro": "Mercado"}]
     assert client.get("/categories").headers["cache-control"] == "no-store"
 
+    # Legacy data can contain two spellings; choosing an existing exact spelling must still work.
+    with repository._connection:
+        repository._connection.execute(
+            "INSERT INTO categories (macro, micro) VALUES (?, ?)", ("casa", "Antigo")
+        )
+    assert (
+        client.post(
+            "/categories", json={"macro": "Casa", "micro": "Luz", "confirmed": True}
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/categories", json={"macro": "CASA", "micro": "Outro", "confirmed": True}
+        ).status_code
+        == 409
+    )
+
 
 def test_category_can_only_be_deleted_when_unused_and_requires_confirmation(tmp_path):
     client, repository = client_for(tmp_path)

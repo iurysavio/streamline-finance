@@ -244,3 +244,41 @@ def test_review_screen_finds_prior_payment_and_corrects_it_without_reimport(tmp_
             ]
             == 1234
         )
+
+
+def test_restoring_fatura_payment_as_expense_warns_about_double_count(tmp_path, monkeypatch):
+    import httpx2
+
+    with TestClient(create_app(data_root=tmp_path / "local")) as client:
+        client.post(
+            "/imports/confirm",
+            data={"source_key": SOURCE, "person": "self", "confirmed": "true"},
+            files={"file": ("synthetic.csv", CSV, "text/csv")},
+        )
+        client.post(
+            f"/transactions/{SOURCE}/payment-example/movement-type",
+            json={"movement_type": "transfer", "confirmed": True},
+        )
+        monkeypatch.setattr(
+            httpx2,
+            "get",
+            lambda url, **kwargs: client.get(
+                url.removeprefix("http://127.0.0.1:8000"), params=kwargs.get("params")
+            ),
+        )
+        monkeypatch.setattr(
+            httpx2,
+            "post",
+            lambda url, **kwargs: client.post(
+                url.removeprefix("http://127.0.0.1:8000"), json=kwargs.get("json")
+            ),
+        )
+        app = AppTest.from_file(
+            Path(__file__).resolve().parents[1] / "app.py", default_timeout=15
+        ).run()
+        app.radio(key="data_mode_label").set_value("Meus dados locais").run()
+        app.switch_page("pages/3_Revisar.py").run()
+        app.radio(key="review_view").set_value("Já revisadas").run()
+        app.text_input(key="correction-search").set_value("PAGAMENTO DE FATURA").run()
+        app.selectbox(key=f"correct-movement-{SOURCE}-payment-example").select("Despesa").run()
+        assert any("duplicar as compras" in warning.value for warning in app.warning)

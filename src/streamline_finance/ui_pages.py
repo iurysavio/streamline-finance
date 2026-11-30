@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import os
-from datetime import date
+from calendar import monthrange
+from datetime import date, timedelta
 from difflib import get_close_matches
 from pathlib import Path
 
@@ -30,10 +31,13 @@ from streamline_finance.ui_summary import (
     PeriodComparison,
     SpendingTrendPoint,
     build_spending_trend,
+    cash_flow_transactions,
     category_highlights,
     compare_spending_periods,
     format_brl,
     in_reporting_range,
+    purchase_view_transactions,
+    spending_by_category,
     top_expenses,
 )
 
@@ -69,6 +73,22 @@ def _demo_transactions() -> tuple[Transaction, ...]:
     return st.session_state["demo_transactions"]
 
 
+def filter_analysis_transactions(transactions, *, macro: str | None, micro: str | None) -> tuple:
+    return tuple(
+        row
+        for row in transactions
+        if (
+            macro is None
+            or (row.category.macro == macro if row.category else macro == "Sem categoria")
+        )
+        and (micro is None or (row.category.micro == micro if row.category else micro == "Revisar"))
+    )
+
+
+def _set_monthly_granularity() -> None:
+    st.session_state["analysis_granularity"] = "Mês a mês"
+
+
 def _api_url() -> str:
     return os.environ.get("STREAMLIT_FINANCE_API_URL", DEFAULT_API_URL).rstrip("/")
 
@@ -83,6 +103,13 @@ def _api_get(path: str, **params):
 def _api_post(path: str, *, data=None, files=None, json=None):
     try:
         return httpx.post(f"{_api_url()}{path}", data=data, files=files, json=json, timeout=20.0)
+    except httpx.HTTPError:
+        return None
+
+
+def _api_delete(path: str, **params):
+    try:
+        return httpx.delete(f"{_api_url()}{path}", params=params, timeout=10.0)
     except httpx.HTTPError:
         return None
 
@@ -123,6 +150,10 @@ def _real_transactions() -> tuple[StoredTransaction, ...] | None:
                 category=category,
                 source_kind=SourceKind(row["source_kind"]),
                 invoice_month=row.get("invoice_month"),
+                invoice_id=row.get("invoice_id"),
+                linked_invoice_id=row.get("linked_invoice_id"),
+                purchase_kind=row.get("purchase_kind"),
+                purchase_kind_suggestion=row.get("purchase_kind_suggestion"),
             )
         )
     return tuple(transactions)
@@ -136,12 +167,24 @@ def _transactions_for_mode() -> tuple[StoredTransaction, ...] | tuple[Transactio
 
 def render_analysis_page() -> None:
     st.title("Análise de gastos")
+    view_label = st.radio(
+        "Visão do painel",
+        ("Gastos por compra", "Fluxo de caixa"),
+        horizontal=True,
+        key="analysis_view",
+    )
     if _mode() == "demo":
         st.warning("Modo Demo: dados inteiramente fictícios; alterações ficam só nesta sessão.")
 
-    transactions = _transactions_for_mode()
-    if transactions is None:
+    source_transactions = _transactions_for_mode()
+    if source_transactions is None:
         return
+    cash_view = view_label == "Fluxo de caixa"
+    transactions = (
+        cash_flow_transactions(source_transactions)
+        if cash_view
+        else purchase_view_transactions(source_transactions)
+    )
 
     today = date.today()
     default_start = date(today.year, today.month, 1) if today.month > 1 else date(today.year, 1, 1)
@@ -163,16 +206,68 @@ def render_analysis_page() -> None:
     if start > end:
         st.error("A data inicial precisa ser anterior à data final.")
         return
-    filtered = tuple(
+    if not cash_view and any(
+        isinstance(row, StoredTransaction) and row.invoice_month for row in transactions
+    ):
+        start = start.replace(day=1)
+        end = date(end.year, end.month, monthrange(end.year, end.month)[1])
+        st.caption(
+            "Faturas/parcelas são somadas por mês completo; compras à vista mantêm sua data exata."
+        )
+    person_filtered = tuple(
         row
         for row in transactions
         if person_choice == "Todos" or row.person is _person_map()[person_choice]
     )
+    categories = [row.category for row in person_filtered if row.category is not None]
+    has_uncategorized = any(
+        row.movement_type is MovementType.EXPENSE and row.category is None
+        for row in person_filtered
+    )
+    macros = ["Todas", *sorted({category.macro for category in categories})]
+    if has_uncategorized:
+        macros.append("Sem categoria")
+    macro_col, micro_col = st.columns(2)
+    macro_choice = macro_col.selectbox("Macrocategoria", macros, key="analysis_macro_filter")
+    if st.session_state.get("analysis_macro_for_micro") != macro_choice:
+        st.session_state["analysis_micro_filter"] = "Todas"
+        st.session_state["analysis_macro_for_micro"] = macro_choice
+    if macro_choice == "Sem categoria":
+        micros = ["Todas", "Revisar"]
+    else:
+        micros = [
+            "Todas",
+            *sorted(
+                {
+                    category.micro
+                    for category in categories
+                    if macro_choice == "Todas" or category.macro == macro_choice
+                }
+            ),
+        ]
+        if macro_choice == "Todas" and has_uncategorized:
+            micros.append("Revisar")
+    micro_choice = micro_col.selectbox("Microcategoria", micros, key="analysis_micro_filter")
+    filtered = filter_analysis_transactions(
+        person_filtered,
+        macro=None if macro_choice == "Todas" else macro_choice,
+        micro=None if micro_choice == "Todas" else micro_choice,
+    )
 
     summary_mode = "demo" if _mode() == "demo" else "real"
     st.subheader(
-        "💸 Gasto líquido do período",
-        help="Despesas confirmadas menos estornos no intervalo e pessoa escolhidos.",
+        "💸 Saída de caixa do período" if cash_view else "💸 Gasto líquido do período",
+        help=(
+            "Despesas bancárias confirmadas e pagamentos vinculados a faturas, "
+            "considerando estornos e parcelas não distribuídas."
+            if cash_view
+            else "Despesas confirmadas menos estornos no intervalo e pessoa escolhidos."
+        ),
+    )
+    monthly_invoice_rows = tuple(
+        row
+        for row in filtered
+        if isinstance(row, StoredTransaction) and row.invoice_month is not None
     )
     total_points = build_spending_trend(
         filtered,
@@ -183,11 +278,18 @@ def render_analysis_page() -> None:
     )
     total_minor = sum(point.amount_minor_units for point in total_points)
     largest_category, largest_amount, best_category, previous_amount, current_amount = (
-        category_highlights(filtered, start=start, end=end)
+        category_highlights(
+            filtered,
+            start=start,
+            end=end,
+            compare_by_month=not cash_view and bool(monthly_invoice_rows),
+        )
     )
     all_expenses = top_expenses(filtered, start=start, end=end, limit=None)
     cards = st.columns(4)
-    cards[0].metric("Gastos confirmados", format_brl(total_minor))
+    cards[0].metric(
+        "Saídas de caixa" if cash_view else "Gastos confirmados", format_brl(total_minor)
+    )
     cards[1].metric(
         "Maior microcategoria",
         format_brl(largest_amount) if largest_category else "—",
@@ -210,6 +312,24 @@ def render_analysis_page() -> None:
     )
     if all_expenses:
         cards[3].caption(_split_description(all_expenses[0].description)[1])
+
+    breakdown = spending_by_category(filtered, start=start, end=end)
+    if cash_view and ("Fatura", "Pagamento não distribuído") in breakdown:
+        st.warning(
+            "Pagamentos parciais ou faturas não totalmente revisadas aparecem "
+            "sem rateio por categoria."
+        )
+    if not cash_view:
+        unknown = sum(
+            row.purchase_kind is None
+            for row in monthly_invoice_rows
+            if row.movement_type is MovementType.EXPENSE
+        )
+        if unknown:
+            st.warning(
+                f"{unknown} lançamento(s) do cartão sem definição de à vista/parcela; "
+                "mostrados por competência até a revisão."
+            )
 
     control_col, dimension_col = st.columns(2)
     granularity_label = control_col.radio(
@@ -234,8 +354,25 @@ def render_analysis_page() -> None:
         "Macrocategoria": "macro",
         "Microcategoria": "micro",
     }[dimension_label]
+    trend_rows = (
+        tuple(row for row in filtered if row not in monthly_invoice_rows)
+        if not cash_view and granularity != "month"
+        else filtered
+    )
+    if trend_rows != filtered:
+        monthly_minor = sum(
+            point.amount_minor_units
+            for point in build_spending_trend(
+                monthly_invoice_rows, start=start, end=end, granularity="month", dimension="total"
+            )
+        )
+        st.caption(
+            f"Parcelas/lançamentos sem dia de gasto no gráfico: {format_brl(monthly_minor)} "
+            "(incluídos no total mensal)."
+        )
+        st.button("Ver mês a mês", key="invoice-go-monthly", on_click=_set_monthly_granularity)
     trend = build_spending_trend(
-        filtered,
+        trend_rows,
         start=start,
         end=end,
         granularity=granularity,
@@ -245,20 +382,20 @@ def render_analysis_page() -> None:
     if not trend:
         st.info("Nenhum gasto confirmado neste período e filtro.")
     else:
-        chart = _trend_chart(trend, granularity, dimension)
+        chart = _trend_chart(
+            trend,
+            granularity,
+            dimension,
+            y_title="Saída de caixa (R$)" if cash_view else "Gasto líquido (R$)",
+        )
         st.plotly_chart(chart, width="stretch", config={"scrollZoom": False, "displaylogo": False})
-        if granularity != "month" and any(row.invoice_month for row in filtered):
-            st.caption(
-                "Lançamentos de fatura são agrupados no primeiro dia da competência; "
-                "use Mês a mês para compará-los."
-            )
         if dimension == "person":
             st.caption("Selecione uma pessoa no filtro para isolar seus gastos.")
         elif dimension in {"macro", "micro"}:
             st.caption("O gráfico mostra uma dimensão por vez para manter a leitura clara.")
 
     st.subheader(
-        "📋 Maiores gastos no período",
+        "📋 Desembolsos no período" if cash_view else "📋 Maiores gastos no período",
         help=("Transações individuais no intervalo/pessoa selecionados. Estornos não entram."),
     )
     if all_expenses:
@@ -274,7 +411,13 @@ def render_analysis_page() -> None:
         ),
     )
     person_code = _person_map()[person_choice].value if person_choice != "Todos" else None
-    comparison = compare_spending_periods(filtered, start=start, end=end, person=person_code)
+    comparison = compare_spending_periods(
+        filtered,
+        start=start,
+        end=end,
+        person=person_code,
+        compare_by_month=not cash_view and bool(monthly_invoice_rows),
+    )
     comparison_col1, comparison_col2, comparison_col3 = st.columns(3)
     comparison_col1.metric(
         f"Selecionado ({start.isoformat()} — {end.isoformat()})",
@@ -287,7 +430,15 @@ def render_analysis_page() -> None:
     )
     _render_variation_card(comparison_col3, comparison.variation_percent)
     st.plotly_chart(
-        _period_comparison_chart(comparison), width="stretch", config={"displaylogo": False}
+        _period_comparison_chart(
+            comparison,
+            title="Saída de caixa entre períodos iguais"
+            if cash_view
+            else "Gasto líquido entre períodos iguais",
+            y_title="Saída de caixa (R$)" if cash_view else "Gasto líquido (R$)",
+        ),
+        width="stretch",
+        config={"displaylogo": False},
     )
 
     if _mode() == "demo":
@@ -334,7 +485,12 @@ def uncategorized_expenses(
     )
 
 
-def _period_comparison_chart(comparison: PeriodComparison) -> go.Figure:
+def _period_comparison_chart(
+    comparison: PeriodComparison,
+    *,
+    title: str = "Gasto líquido entre períodos iguais",
+    y_title: str = "Gasto líquido (R$)",
+) -> go.Figure:
     values = [comparison.previous_total_minor_units, comparison.current_total_minor_units]
     labels = [format_brl(value) for value in values]
     figure = go.Figure(
@@ -349,10 +505,10 @@ def _period_comparison_chart(comparison: PeriodComparison) -> go.Figure:
         )
     )
     figure.update_layout(
-        title="Gasto líquido entre períodos iguais",
+        title=title,
         height=300,
         separators=",.",
-        yaxis_title="Gasto líquido (R$)",
+        yaxis_title=y_title,
         yaxis_rangemode="tozero",
     )
     figure.update_yaxes(tickprefix="R$ ", tickformat=",.2f")
@@ -372,6 +528,7 @@ def _top_expense_rows(expenses) -> list[dict[str, str]]:
                 else occurred_on,
                 "Tipo de pagamento": payment,
                 "Descrição": description,
+                "Compra original": (get("purchase_on").isoformat() if get("purchase_on") else ""),
                 "Competência": get("invoice_month") or "",
                 "Pessoa": _person_label(get("person")),
                 "Macro": get("category_macro"),
@@ -490,8 +647,25 @@ def _trend_chart(
     points: tuple[SpendingTrendPoint, ...],
     granularity: str,
     dimension: str,
+    *,
+    y_title: str = "Gasto líquido (R$)",
 ) -> go.Figure:
     figure = go.Figure()
+    periods = [
+        date.fromisoformat(f"{point.period}-01")
+        if granularity == "month"
+        else date.fromisoformat(point.period)
+        for point in points
+    ]
+    first, last = min(periods), max(periods)
+    if granularity == "month":
+        axis_start = first.replace(day=1)
+        axis_end = date(last.year, last.month, monthrange(last.year, last.month)[1])
+        tickformat = "%b %Y"
+    else:
+        padding = 3 if granularity == "day" and first == last else 7
+        axis_start, axis_end = first - timedelta(days=padding), last + timedelta(days=padding)
+        tickformat = "%d/%m/%Y"
     for group in sorted({point.group for point in points}):
         series = [point for point in points if point.group == group]
         figure.add_scatter(
@@ -502,12 +676,16 @@ def _trend_chart(
             customdata=[format_brl(point.amount_minor_units) for point in series],
             name=_person_label(group) if dimension == "person" else group,
             mode="lines+markers",
-            hovertemplate="%{x|%d/%m/%Y}<br>%{customdata}<extra>%{fullData.name}</extra>",
+            hovertemplate=f"%{{x|{tickformat}}}<br>%{{customdata}}<extra>%{{fullData.name}}</extra>",
         )
-    figure.update_layout(
-        height=380, separators=",.", yaxis_title="Gasto líquido (R$)", hovermode="closest"
-    )
+    figure.update_layout(height=380, separators=",.", yaxis_title=y_title, hovermode="closest")
     figure.update_yaxes(tickprefix="R$ ", tickformat=",.2f")
+    figure.update_xaxes(
+        type="date",
+        range=[axis_start.isoformat(), axis_end.isoformat()],
+        tickformat=tickformat,
+        tickangle=-35,
+    )
     return figure
 
 
@@ -824,8 +1002,16 @@ def _render_real_review() -> None:
     view = (
         "Despesas sem categoria"
         if only_uncategorized
-        else st.radio("Mostrar", ("Pendentes", "Já revisadas"), horizontal=True, key="review_view")
+        else st.radio(
+            "Mostrar",
+            ("Pendentes", "Já revisadas", "Conciliar faturas"),
+            horizontal=True,
+            key="review_view",
+        )
     )
+    if view == "Conciliar faturas":
+        _render_invoice_reconciliation()
+        return
     st.header(
         "Revisar despesas sem categoria"
         if only_uncategorized
@@ -921,6 +1107,7 @@ def _render_real_review() -> None:
 
 
 def _render_confirmed_corrections(rows: list[dict], categories: set[Category]) -> None:
+    _render_purchase_kind_review(rows)
     st.caption(
         "Filtre e corrija uma movimentação por vez; os lançamentos originais são preservados."
     )
@@ -996,6 +1183,15 @@ def _render_confirmed_corrections(rows: list[dict], categories: set[Category]) -
     st.session_state.setdefault(movement_key, labels[current_type])
     selected_kind = st.selectbox("Nova natureza", tuple(labels.values()), key=movement_key)
     movement_type = {label: code for code, label in labels.items()}[selected_kind]
+    if (
+        selected_kind == "Despesa"
+        and current_type == "transfer"
+        and (row.get("linked_invoice_id") is not None or "fatura" in row["description"].casefold())
+    ):
+        st.warning(
+            "Se for pagamento da fatura, mantenha Transferência e vincule-o à fatura "
+            "em Conciliar faturas. Classificá-lo como despesa pode duplicar as compras."
+        )
     macro = micro = None
     if movement_type == "expense":
         macro_key = f"macro-correction-{row_key}"
@@ -1045,6 +1241,186 @@ def _render_confirmed_corrections(rows: list[dict], categories: set[Category]) -
             ):
                 st.session_state.pop(key, None)
         _show_action_result(response, "Classificação corrigida e registrada no histórico.")
+
+
+def _render_purchase_kind_review(rows: list[dict]) -> None:
+    with st.expander("Definir compra à vista ou parcela"):
+        invoice_rows = [
+            row
+            for row in rows
+            if row.get("invoice_id") is not None and row["movement_type"] == "expense"
+        ]
+        if not invoice_rows:
+            st.info("Não há despesas de cartão confirmadas para definir.")
+            return
+        row = st.selectbox(
+            "Compra do cartão",
+            invoice_rows,
+            format_func=lambda item: (
+                f"{item['invoice_month']} · {item['occurred_on']} · {item['description']} "
+                f"· {format_brl(item['amount_minor_units'])}"
+            ),
+            key="purchase-kind-row",
+        )
+        st.caption(
+            "O CSV C6 pode ter parcelas alteradas por editor e o Nubank não traz campo "
+            "separado; confira a fatura antes de decidir."
+        )
+        kinds = {"À vista": "single", "Parcela": "installment"}
+        current = row.get("purchase_kind")
+        suggestion = row.get("purchase_kind_suggestion")
+        if suggestion and not current:
+            st.caption("Sugestão do arquivo C6: à vista. Confira antes de confirmar.")
+        key = f"{row['source_key']}-{row['transaction_id']}"
+        selected = st.selectbox(
+            "Tipo confirmado",
+            tuple(kinds),
+            index=(
+                list(kinds.values()).index(current or suggestion)
+                if (current or suggestion) in kinds.values()
+                else None
+            ),
+            placeholder="Selecione",
+            key=f"purchase-kind-selection-{key}",
+        )
+        confirmed = st.checkbox("Confirmo o tipo da compra", key=f"purchase-kind-confirm-{key}")
+        if st.button("Salvar tipo da compra", disabled=not selected or not confirmed):
+            response = _api_post(
+                f"/transactions/{row['source_key']}/{row['transaction_id']}/purchase-kind",
+                json={"kind": kinds[selected], "confirmed": True},
+            )
+            _show_action_result(response, "Tipo da compra registrado.")
+
+
+def _render_invoice_reconciliation() -> None:
+    invoices_response = _api_get("/invoices")
+    transactions_response = _api_get("/transactions")
+    if invoices_response is None or transactions_response is None:
+        _api_offline_message()
+        return
+    if invoices_response.status_code != 200 or transactions_response.status_code != 200:
+        st.error("Não foi possível carregar as faturas e movimentações.")
+        return
+    invoices = invoices_response.json()["invoices"]
+    rows = transactions_response.json()["transactions"]
+    if not invoices:
+        st.info("Importe uma fatura e revise os lançamentos antes de conciliar pagamentos.")
+        return
+    invoice = st.selectbox(
+        "Fatura para conciliar",
+        invoices,
+        format_func=lambda item: (
+            f"{item['source_key']} · {item['invoice_month']} · "
+            f"Soma bruta {format_brl(item['total_minor_units'])}"
+        ),
+        key="reconcile-invoice",
+    )
+    invoice_id = invoice["batch_id"]
+    charges = [row for row in rows if row.get("invoice_id") == invoice_id]
+    linked = [row for row in rows if row.get("linked_invoice_id") == invoice_id]
+    difference = (
+        format_brl(invoice["remaining_minor_units"])
+        if invoice["remaining_minor_units"] is not None
+        else "— (há pendências)"
+    )
+    st.write(
+        f"Soma líquida bruta do CSV: {format_brl(invoice['total_minor_units'])} · "
+        f"Despesas confirmadas: {format_brl(invoice['expense_minor_units'])} · "
+        f"Pago vinculado: {format_brl(invoice['paid_minor_units'])} · "
+        f"Diferença: {difference}"
+    )
+    if invoice["pending_count"]:
+        st.warning(f"{invoice['pending_count']} lançamento(s) da fatura aguardam revisão.")
+    by_category: dict[tuple[str, str], int] = {}
+    for row in charges:
+        if row["movement_type"] not in {"expense", "pending"}:
+            continue
+        key = (
+            (row["category"]["macro"], row["category"]["micro"])
+            if row["movement_type"] == "expense" and row["category"]
+            else ("Revisar", "Pendente ou sem categoria")
+        )
+        by_category[key] = by_category.get(key, 0) - row["amount_minor_units"]
+    st.subheader("Composição da fatura por categoria")
+    st.table(
+        [
+            {"Macro": macro, "Micro": micro, "Valor líquido": format_brl(value)}
+            for (macro, micro), value in sorted(by_category.items())
+        ]
+    )
+    st.caption(
+        "Esta composição é informativa. Pagamento parcial fica não distribuído "
+        "na visão de caixa até existir uma regra de alocação definida."
+    )
+    if linked:
+        st.subheader("Pagamentos vinculados")
+        st.dataframe(
+            [
+                {
+                    "Data": row["occurred_on"],
+                    "Origem": row["source_key"],
+                    "Descrição": row["description"],
+                    "Valor": format_brl(-row["amount_minor_units"]),
+                }
+                for row in linked
+            ],
+            hide_index=True,
+        )
+        to_unlink = st.selectbox(
+            "Pagamento para desvincular",
+            linked,
+            format_func=lambda item: (
+                f"{item['occurred_on']} · {item['source_key']} · "
+                f"{format_brl(-item['amount_minor_units'])}"
+            ),
+            key="reconcile-unlink-row",
+        )
+        if st.checkbox("Confirmo desvincular este pagamento", key="reconcile-unlink-confirm"):
+            if st.button("Desvincular pagamento"):
+                response = _api_delete(
+                    f"/invoices/{invoice_id}/payments/{to_unlink['source_key']}/"
+                    f"{to_unlink['transaction_id']}",
+                    confirmed="true",
+                )
+                _show_action_result(response, "Vínculo removido.")
+    candidates = [
+        row
+        for row in rows
+        if row["source_kind"] == "bank_account"
+        and row["movement_type"] == "transfer"
+        and row["amount_minor_units"] < 0
+        and row["person"] == invoice["person"]
+        and row.get("linked_invoice_id") is None
+    ]
+    if not candidates:
+        st.info(
+            "Nenhuma saída bancária confirmada como Transferência está disponível. "
+            "Revise a natureza do pagamento antes de vinculá-lo."
+        )
+        return
+    payment = st.selectbox(
+        "Pagamento bancário",
+        candidates,
+        format_func=lambda item: (
+            f"{item['occurred_on']} · {item['source_key']} · {item['description']} · "
+            f"{format_brl(-item['amount_minor_units'])}"
+        ),
+        key="reconcile-payment",
+    )
+    st.caption("Selecione e confira a fatura e a saída bancária: mesmo valor não prova relação.")
+    confirmed = st.checkbox(
+        "Confirmo o vínculo entre este pagamento e a fatura", key="reconcile-confirm"
+    )
+    if st.button("Vincular pagamento à fatura", disabled=not confirmed):
+        response = _api_post(
+            f"/invoices/{invoice_id}/payments",
+            json={
+                "source_key": payment["source_key"],
+                "transaction_id": payment["transaction_id"],
+                "confirmed": True,
+            },
+        )
+        _show_action_result(response, "Pagamento vinculado à fatura.")
 
 
 def _review_rules() -> list[CategorizationRule]:
@@ -1130,23 +1506,46 @@ def _category_selectors(categories: set[Category], key: str) -> tuple[str | None
 
 def _category_management(categories: set[Category], *, demo: bool) -> None:
     with st.expander("Cadastrar categoria"):
-        macro = st.text_input("Nova macrocategoria", key="new-category-macro")
+        macros_by_normalized = {}
+        for category in sorted(categories, key=lambda item: (item.macro.casefold(), item.macro)):
+            macros_by_normalized.setdefault(category.macro.casefold(), category.macro)
+        macros = sorted(macros_by_normalized.values())
+        macro_option = st.selectbox(
+            "Macrocategoria cadastrada",
+            ("Nova macrocategoria", *macros),
+            key="new-category-existing-macro",
+        )
+        macro = (
+            st.text_input("Nova macrocategoria", key="new-category-macro")
+            if macro_option == "Nova macrocategoria"
+            else macro_option
+        )
         micro = st.text_input("Nova microcategoria", key="new-category-micro")
 
         def normalize(value):
             return " ".join(value.split()).casefold()
 
         macro, micro = " ".join(macro.split()), " ".join(micro.split())
+        duplicate_macro = macro_option == "Nova macrocategoria" and any(
+            normalize(existing) == normalize(macro) for existing in macros
+        )
         exact = any(
             normalize(c.macro) == normalize(macro) and normalize(c.micro) == normalize(micro)
             for c in categories
         )
-        names = sorted({c.macro for c in categories} | {c.micro for c in categories})
+        names = (
+            macros
+            if macro_option == "Nova macrocategoria"
+            else sorted({c.micro for c in categories if c.macro == macro})
+        )
         similar = (
             sorted(
                 set(
-                    get_close_matches(macro, names, cutoff=0.8)
-                    + get_close_matches(micro, names, cutoff=0.8)
+                    get_close_matches(
+                        macro if macro_option == "Nova macrocategoria" else micro,
+                        names,
+                        cutoff=0.8,
+                    )
                 )
             )
             if macro and micro
@@ -1154,10 +1553,15 @@ def _category_management(categories: set[Category], *, demo: bool) -> None:
         )
         if exact:
             st.warning("Essa categoria já existe.")
+        if duplicate_macro:
+            st.warning("Essa macrocategoria já existe. Selecione a grafia cadastrada acima.")
         if similar and not exact:
             st.warning("Nomes parecidos já existentes: " + ", ".join(similar))
         confirmed = st.checkbox("Confirmo o cadastro da categoria", key="new-category-confirm")
-        if st.button("Cadastrar", disabled=not macro or not micro or exact or not confirmed):
+        if st.button(
+            "Cadastrar",
+            disabled=not macro or not micro or exact or duplicate_macro or not confirmed,
+        ):
             if demo:
                 st.session_state.setdefault("demo_categories", []).append(Category(macro, micro))
                 st.rerun()

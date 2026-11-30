@@ -187,6 +187,47 @@ def test_review_page_shows_pending_transactions_and_manual_category_confirmation
         sandbox.cleanup()
 
 
+def test_new_microcategory_uses_registered_macro_spelling_in_review(tmp_path, monkeypatch):
+    import httpx2
+    from fastapi.testclient import TestClient
+
+    from streamline_finance.api import create_app
+    from streamline_finance.domain import Category
+    from streamline_finance.storage import FinanceRepository
+
+    with FinanceRepository(tmp_path / "db" / "finance.sqlite3") as repository:
+        repository.add_category(Category("Casa", "Mercado"))
+        with TestClient(create_app(repository=repository)) as client:
+            monkeypatch.setattr(
+                httpx2,
+                "get",
+                lambda url, **kwargs: client.get(
+                    url.removeprefix("http://127.0.0.1:8000"), params=kwargs.get("params")
+                ),
+            )
+            monkeypatch.setattr(
+                httpx2,
+                "post",
+                lambda url, **kwargs: client.post(
+                    url.removeprefix("http://127.0.0.1:8000"), json=kwargs.get("json")
+                ),
+            )
+            app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=15).run()
+            app.radio(key="data_mode_label").set_value("Meus dados locais").run()
+            app.switch_page("pages/3_Revisar.py").run()
+            app.text_input(key="new-category-macro").set_value(" CASA ").run()
+            assert any("Selecione" in warning.value for warning in app.warning)
+            app.selectbox(key="new-category-existing-macro").select("Casa").run()
+            app.text_input(key="new-category-micro").set_value("Luz").run()
+            app.checkbox(key="new-category-confirm").check().run()
+            next(button for button in app.button if button.label == "Cadastrar").click().run()
+            assert not app.exception
+            assert set(repository.list_categories()) == {
+                Category("Casa", "Mercado"),
+                Category("Casa", "Luz"),
+            }
+
+
 def test_confirmed_history_suggests_for_new_pending_import_without_classifying(
     tmp_path, monkeypatch
 ):
@@ -323,6 +364,78 @@ def test_expense_filters_apply_to_all_period_rows():
     app.multiselect(key="expense-filter-Macro").select("Lazer").run()
     assert not app.exception
     assert set(app.dataframe[0].value["Macro"]) == {"Lazer"}
+
+
+def test_global_macro_micro_filter_supplies_the_same_rows_to_panel_calculations():
+    from datetime import date
+
+    from streamline_finance.domain import Category, MovementType, Person, SourceKind
+    from streamline_finance.storage import StoredTransaction
+    from streamline_finance.ui_pages import filter_analysis_transactions
+    from streamline_finance.ui_summary import build_spending_trend, top_expenses
+
+    rows = (
+        StoredTransaction(
+            "delivery-a",
+            "card",
+            "A",
+            -1000,
+            "BRL",
+            MovementType.EXPENSE,
+            Person.SELF,
+            date(2026, 9, 2),
+            None,
+            Category("Lazer", "Delivery"),
+            SourceKind.CREDIT_CARD,
+        ),
+        StoredTransaction(
+            "delivery-b",
+            "card",
+            "B",
+            -2500,
+            "BRL",
+            MovementType.EXPENSE,
+            Person.SELF,
+            date(2026, 9, 3),
+            None,
+            Category("Lazer", "Delivery"),
+            SourceKind.CREDIT_CARD,
+        ),
+        StoredTransaction(
+            "grocery",
+            "card",
+            "C",
+            -4000,
+            "BRL",
+            MovementType.EXPENSE,
+            Person.SELF,
+            date(2026, 9, 4),
+            None,
+            Category("Casa", "Mercado"),
+            SourceKind.CREDIT_CARD,
+        ),
+    )
+    selected = filter_analysis_transactions(rows, macro="Lazer", micro="Delivery")
+    trend = build_spending_trend(
+        selected,
+        start=date(2026, 9, 1),
+        end=date(2026, 9, 30),
+        granularity="month",
+        dimension="micro",
+    )
+    expenses = top_expenses(selected, start=date(2026, 9, 1), end=date(2026, 9, 30), limit=None)
+    assert sum(point.amount_minor_units for point in trend) == 3500
+    assert {row.transaction_id for row in expenses} == {"delivery-a", "delivery-b"}
+
+
+def test_single_point_plotly_axis_uses_calendar_dates_without_subsecond_ticks():
+    from streamline_finance.ui_pages import _trend_chart
+    from streamline_finance.ui_summary import SpendingTrendPoint
+
+    chart = _trend_chart((SpendingTrendPoint("2026-09-06", "Delivery", 8650),), "day", "micro")
+    assert chart.layout.xaxis.type == "date"
+    assert chart.layout.xaxis.tickformat == "%d/%m/%Y"
+    assert chart.layout.xaxis.range == ("2026-09-03", "2026-09-09")
 
 
 def test_demo_category_can_be_deleted_if_unused():

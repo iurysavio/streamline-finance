@@ -72,6 +72,23 @@ class StoredTransaction:
     category: Category | None
     source_kind: SourceKind
     invoice_month: str | None = None
+    invoice_id: int | None = None
+    linked_invoice_id: int | None = None
+    purchase_kind: str | None = None
+    purchase_on: date | None = None
+    purchase_kind_suggestion: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class StoredInvoice:
+    batch_id: int
+    source_key: str
+    invoice_month: str
+    person: Person
+    total_minor_units: int
+    paid_minor_units: int
+    expense_minor_units: int
+    pending_count: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -359,11 +376,149 @@ class FinanceRepository:
     @_serialized
     def list_transactions(self) -> tuple[StoredTransaction, ...]:
         rows = self._connection.execute(
-            "SELECT t.*, i.invoice_month FROM transactions t "
+            "SELECT t.*, i.invoice_month, i.batch_id AS invoice_id, "
+            "p.invoice_batch_id AS linked_invoice_id, k.kind AS purchase_kind FROM transactions t "
             "LEFT JOIN card_invoices i ON i.batch_id = t.import_batch_id "
+            "LEFT JOIN invoice_payments p ON p.payment_transaction_id = t.id "
+            "LEFT JOIN invoice_purchase_kind k ON k.transaction_id = t.id "
             "ORDER BY t.occurred_on, t.id"
         ).fetchall()
         return tuple(_stored_transaction(row) for row in rows)
+
+    @_serialized
+    def list_invoices(self) -> tuple[StoredInvoice, ...]:
+        rows = self._connection.execute(
+            "SELECT i.batch_id, i.source_key, i.invoice_month, b.person, "
+            "COALESCE((SELECT -SUM(t.amount_minor_units) FROM transactions t "
+            "WHERE t.import_batch_id = i.batch_id), 0) AS total_minor_units, "
+            "COALESCE((SELECT -SUM(t.amount_minor_units) FROM transactions t "
+            "WHERE t.import_batch_id = i.batch_id AND t.movement_type = 'expense'), 0) "
+            "AS expense_minor_units, "
+            "(SELECT COUNT(*) FROM transactions t WHERE t.import_batch_id = i.batch_id "
+            "AND t.movement_type = 'pending') AS pending_count, "
+            "COALESCE((SELECT -SUM(t.amount_minor_units) FROM invoice_payments p "
+            "JOIN transactions t ON t.id = p.payment_transaction_id "
+            "WHERE p.invoice_batch_id = i.batch_id), 0) AS paid_minor_units "
+            "FROM card_invoices i JOIN import_batches b ON b.id = i.batch_id "
+            "ORDER BY i.invoice_month DESC, i.batch_id"
+        ).fetchall()
+        return tuple(
+            StoredInvoice(
+                row["batch_id"],
+                row["source_key"],
+                row["invoice_month"],
+                Person(row["person"]),
+                row["total_minor_units"],
+                row["paid_minor_units"],
+                row["expense_minor_units"],
+                row["pending_count"],
+            )
+            for row in rows
+        )
+
+    @_serialized
+    def confirm_purchase_kind(
+        self, source_key: str, external_id: str, kind: str, *, confirm: bool = False
+    ) -> StoredTransaction:
+        if not confirm or kind not in {"single", "installment"}:
+            raise ValueError("confirm a valid purchase kind")
+        with self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            row = self._connection.execute(
+                "SELECT t.id, k.kind FROM transactions t "
+                "JOIN card_invoices i ON i.batch_id = t.import_batch_id "
+                "LEFT JOIN invoice_purchase_kind k ON k.transaction_id = t.id "
+                "WHERE t.source_key = ? AND t.external_id = ? AND t.movement_type = 'expense'",
+                (source_key, external_id),
+            ).fetchone()
+            if row is None:
+                raise ValueError("choose a confirmed invoice expense")
+            if row["kind"] == kind:
+                raise ValueError("purchase kind has not changed")
+            self._connection.execute(
+                "INSERT INTO invoice_purchase_kind (transaction_id, kind) VALUES (?, ?) "
+                "ON CONFLICT(transaction_id) DO UPDATE SET kind = excluded.kind",
+                (row["id"], kind),
+            )
+            self._connection.execute(
+                "INSERT INTO transaction_reviews "
+                "(transaction_id, previous_value, new_value, reviewed_at) VALUES (?, ?, ?, ?)",
+                (row["id"], f"purchase:{row['kind'] or 'unknown'}", f"purchase:{kind}", _now()),
+            )
+        return self.get_transaction(external_id, source_key=source_key)
+
+    @_serialized
+    def link_invoice_payment(
+        self, invoice_id: int, source_key: str, external_id: str, *, confirm: bool = False
+    ) -> None:
+        if not confirm:
+            raise ValueError("explicit confirmation required")
+        with self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            invoice = self._connection.execute(
+                "SELECT b.person, i.source_key FROM card_invoices i "
+                "JOIN import_batches b ON b.id = i.batch_id "
+                "WHERE i.batch_id = ?",
+                (invoice_id,),
+            ).fetchone()
+            if invoice is None:
+                raise KeyError("invoice not found")
+            payment = self._connection.execute(
+                "SELECT t.id, t.person, t.movement_type, t.source_kind, t.currency, "
+                "t.amount_minor_units, p.invoice_batch_id FROM transactions t "
+                "LEFT JOIN invoice_payments p ON p.payment_transaction_id = t.id "
+                "WHERE t.source_key = ? AND t.external_id = ?",
+                (source_key, external_id),
+            ).fetchone()
+            if payment is None:
+                raise KeyError("payment not found")
+            if payment["invoice_batch_id"] is not None:
+                raise ValueError("payment already linked to an invoice")
+            if (
+                source_key == invoice["source_key"]
+                or payment["person"] != invoice["person"]
+                or payment["movement_type"] != MovementType.TRANSFER.value
+                or payment["source_kind"] != SourceKind.BANK_ACCOUNT.value
+                or payment["currency"] != "BRL"
+                or payment["amount_minor_units"] >= 0
+            ):
+                raise ValueError("payment must be a bank outflow transfer for the same person")
+            self._connection.execute(
+                "INSERT INTO invoice_payments "
+                "(payment_transaction_id, invoice_batch_id, linked_at) VALUES (?, ?, ?)",
+                (payment["id"], invoice_id, _now()),
+            )
+            self._connection.execute(
+                "INSERT INTO transaction_reviews "
+                "(transaction_id, previous_value, new_value, reviewed_at) VALUES (?, ?, ?, ?)",
+                (payment["id"], "invoice:unlinked", f"invoice:{invoice_id}", _now()),
+            )
+
+    @_serialized
+    def unlink_invoice_payment(
+        self, invoice_id: int, source_key: str, external_id: str, *, confirm: bool = False
+    ) -> None:
+        if not confirm:
+            raise ValueError("explicit confirmation required")
+        with self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            row = self._connection.execute(
+                "SELECT p.payment_transaction_id FROM invoice_payments p "
+                "JOIN transactions t ON t.id = p.payment_transaction_id "
+                "WHERE p.invoice_batch_id = ? AND t.source_key = ? AND t.external_id = ?",
+                (invoice_id, source_key, external_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError("invoice payment link not found")
+            self._connection.execute(
+                "DELETE FROM invoice_payments WHERE payment_transaction_id = ?",
+                (row[0],),
+            )
+            self._connection.execute(
+                "INSERT INTO transaction_reviews "
+                "(transaction_id, previous_value, new_value, reviewed_at) VALUES (?, ?, ?, ?)",
+                (row[0], f"invoice:{invoice_id}", "invoice:unlinked", _now()),
+            )
 
     @_serialized
     def list_categories(self) -> tuple[Category, ...]:
@@ -394,8 +549,8 @@ class FinanceRepository:
             for c in existing
         ):
             raise ValueError("Categoria já cadastrada")
-        if any(
-            " ".join(c.macro.split()).casefold() == key[0] and c.macro != macro for c in existing
+        if any(" ".join(c.macro.split()).casefold() == key[0] for c in existing) and not any(
+            c.macro == macro for c in existing
         ):
             raise ValueError("Use a grafia da macrocategoria existente")
         with self._connection:
@@ -468,8 +623,12 @@ class FinanceRepository:
     ) -> StoredTransaction:
         if source_key is None:
             rows = self._connection.execute(
-                "SELECT t.*, i.invoice_month FROM transactions t "
+                "SELECT t.*, i.invoice_month, i.batch_id AS invoice_id, "
+                "p.invoice_batch_id AS linked_invoice_id, k.kind AS purchase_kind "
+                "FROM transactions t "
                 "LEFT JOIN card_invoices i ON i.batch_id = t.import_batch_id "
+                "LEFT JOIN invoice_payments p ON p.payment_transaction_id = t.id "
+                "LEFT JOIN invoice_purchase_kind k ON k.transaction_id = t.id "
                 "WHERE t.external_id = ? ORDER BY t.id LIMIT 2",
                 (external_id,),
             ).fetchall()
@@ -480,8 +639,12 @@ class FinanceRepository:
             row = rows[0]
         else:
             row = self._connection.execute(
-                "SELECT t.*, i.invoice_month FROM transactions t "
+                "SELECT t.*, i.invoice_month, i.batch_id AS invoice_id, "
+                "p.invoice_batch_id AS linked_invoice_id, k.kind AS purchase_kind "
+                "FROM transactions t "
                 "LEFT JOIN card_invoices i ON i.batch_id = t.import_batch_id "
+                "LEFT JOIN invoice_payments p ON p.payment_transaction_id = t.id "
+                "LEFT JOIN invoice_purchase_kind k ON k.transaction_id = t.id "
                 "WHERE t.source_key = ? AND t.external_id = ?",
                 (source_key, external_id),
             ).fetchone()
@@ -639,6 +802,13 @@ class FinanceRepository:
                 raise ValueError("classification changed; reload before confirming")
             if movement_type is expected_movement_type and category == expected_category:
                 raise ValueError("classification has not changed")
+            if (
+                movement_type is not MovementType.TRANSFER
+                and self._connection.execute(
+                    "SELECT 1 FROM invoice_payments WHERE payment_transaction_id = ?", (row["id"],)
+                ).fetchone()
+            ):
+                raise ValueError("unlink the invoice before changing the payment classification")
             timestamp = _now()
             cursor = self._connection.execute(
                 "UPDATE transactions SET movement_type = ?, category_macro = ?, "
@@ -691,9 +861,13 @@ class FinanceRepository:
     @_serialized
     def transactions_for_import(self, batch_id: int) -> tuple[StoredTransaction, ...]:
         rows = self._connection.execute(
-            """SELECT t.*, i.invoice_month FROM import_batch_transactions link
+            """SELECT t.*, i.invoice_month, i.batch_id AS invoice_id,
+                      p.invoice_batch_id AS linked_invoice_id, k.kind AS purchase_kind
+               FROM import_batch_transactions link
                JOIN transactions t ON t.id = link.transaction_id
                LEFT JOIN card_invoices i ON i.batch_id = t.import_batch_id
+               LEFT JOIN invoice_payments p ON p.payment_transaction_id = t.id
+               LEFT JOIN invoice_purchase_kind k ON k.transaction_id = t.id
                WHERE link.batch_id = ? ORDER BY t.id""",
             (batch_id,),
         ).fetchall()
@@ -895,6 +1069,17 @@ class FinanceRepository:
                     UNIQUE (source_key, invoice_month)
                 );
 
+                CREATE TABLE IF NOT EXISTS invoice_purchase_kind (
+                    transaction_id INTEGER PRIMARY KEY REFERENCES transactions(id),
+                    kind TEXT NOT NULL CHECK (kind IN ('single', 'installment'))
+                );
+
+                CREATE TABLE IF NOT EXISTS invoice_payments (
+                    payment_transaction_id INTEGER PRIMARY KEY REFERENCES transactions(id),
+                    invoice_batch_id INTEGER NOT NULL REFERENCES card_invoices(batch_id),
+                    linked_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_transactions_occurred_on
                     ON transactions(occurred_on);
                 CREATE INDEX IF NOT EXISTS idx_transactions_movement_type
@@ -931,6 +1116,15 @@ def _transaction_values(
 
 
 def _stored_transaction(row: sqlite3.Row) -> StoredTransaction:
+    fields = json.loads(row["source_fields_json"])
+    suggestion = (
+        "single"
+        if "invoice_month" in row.keys()
+        and row["invoice_month"] is not None
+        and row["amount_minor_units"] < 0
+        and fields.get("Parcela", "").strip().casefold() in {"única", "unica"}
+        else None
+    )
     return StoredTransaction(
         transaction_id=row["external_id"],
         source_key=row["source_key"],
@@ -948,6 +1142,10 @@ def _stored_transaction(row: sqlite3.Row) -> StoredTransaction:
         ),
         source_kind=SourceKind(row["source_kind"]),
         invoice_month=row["invoice_month"] if "invoice_month" in row.keys() else None,
+        invoice_id=row["invoice_id"] if "invoice_id" in row.keys() else None,
+        linked_invoice_id=row["linked_invoice_id"] if "linked_invoice_id" in row.keys() else None,
+        purchase_kind=row["purchase_kind"] if "purchase_kind" in row.keys() else None,
+        purchase_kind_suggestion=suggestion,
     )
 
 

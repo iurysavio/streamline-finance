@@ -3,8 +3,8 @@
 ## Antes de usar
 
 - A implementação da Sprint 7 exige aceite do usuário antes da Sprint 8. Faça backup privado do banco e arquivos originais conforme `sprint-06-operation.md` antes de atualizar uma instalação com dados. A primeira abertura atualiza o esquema SQLite de forma aditiva; a migração foi testada em banco sintético, não no seu backup real.
-- **A conciliação entre pagamento no extrato e total da fatura ainda não está implementada.** Se o pagamento já foi confirmado como despesa, revisar compras da fatura como despesas pode duplicar os gastos. O mecanismo anterior compara pagamento com compra individual e não deve ser tratado como conciliação de fatura.
-- Relatórios usam a competência da fatura para distribuir todos os lançamentos do cartão pelo mês da fatura. Selecionar qualquer intervalo que cruze esse mês inclui a fatura inteira; transações bancárias continuam limitadas pelas datas exatas. A data original de compra continua preservada e aparece na tabela junto à competência. Nos gráficos diários/semanais os totais da fatura ficam no primeiro dia do mês; use Mês a mês para compará-los.
+- A conciliação da Sprint 8 é descrita em `sprint-08-reconciliation.md`. Se o pagamento foi confirmado como despesa, corrigir sua natureza e vinculá-lo à fatura evita somá-lo às compras. O mecanismo antigo de candidatos entre pagamento e compra individual não é conciliação de fatura.
+- A Sprint 8 oferece duas visões: compras à vista no dia original, parcelas no mês da fatura e pagamentos na data real do débito bancário. Consulte `sprint-08-reconciliation.md` para as regras de revisão, intervalos, parcelas ambíguas e pagamentos parciais.
 - Os formatos são específicos dos CSVs examinados: C6 com cabeçalhos em português, separados por `;`, e Nubank com `date,title,amount`. Outros layouts são recusados. Não editar originais nem compartilhar linhas pessoais em issues, logs ou fixtures.
 - A seleção de formato de fatura está no modo **Meus dados locais**; o importador do sandbox Demo continua aceitando somente extrato bancário sintético.
 

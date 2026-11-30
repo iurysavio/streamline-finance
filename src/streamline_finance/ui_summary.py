@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 
-from streamline_finance.domain import Transaction
+from streamline_finance.domain import Category, MovementType, SourceKind, Transaction
 from streamline_finance.storage import StoredTransaction
 
 
@@ -37,6 +37,7 @@ class TopExpense:
     category_micro: str
     amount_minor_units: int
     invoice_month: str | None = None
+    purchase_on: date | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +50,94 @@ class PeriodComparison:
     previous_total_minor_units: int
     variation_minor_units: int
     variation_percent: float | None
+
+
+def purchase_view_transactions(
+    transactions: Iterable[StoredTransaction | Transaction],
+) -> tuple[StoredTransaction | Transaction, ...]:
+    """Use actual purchase date for confirmed single card purchases, invoice month otherwise."""
+    return tuple(
+        replace(row, invoice_month=None)
+        if isinstance(row, StoredTransaction) and row.invoice_id and row.purchase_kind == "single"
+        else row
+        for row in transactions
+    )
+
+
+def spending_by_category(
+    transactions: Iterable[StoredTransaction | Transaction], *, start: date, end: date
+) -> dict[tuple[str, str], int]:
+    """Detail the same signed expense rows as the headline total, including unmatched cash."""
+    totals: dict[tuple[str, str], int] = defaultdict(int)
+    for row in transactions:
+        if row.movement_type is not MovementType.EXPENSE or not in_reporting_range(row, start, end):
+            continue
+        key = (
+            (row.category.macro, row.category.micro)
+            if row.category
+            else ("Sem categoria", "Revisar")
+        )
+        amount = (
+            row.amount_minor_units if isinstance(row, StoredTransaction) else row.amount.minor_units
+        )
+        totals[key] -= amount
+    return dict(totals)
+
+
+def cash_flow_transactions(
+    transactions: Iterable[StoredTransaction | Transaction],
+) -> tuple[StoredTransaction | Transaction, ...]:
+    """Represent bank spending plus confirmed invoice payments on their real payment dates."""
+    history = tuple(transactions)
+    invoices: dict[int, list[StoredTransaction]] = defaultdict(list)
+    payments: dict[int, list[StoredTransaction]] = defaultdict(list)
+    for row in history:
+        if isinstance(row, StoredTransaction) and row.invoice_id is not None:
+            invoices[row.invoice_id].append(row)
+        if isinstance(row, StoredTransaction) and row.linked_invoice_id is not None:
+            payments[row.linked_invoice_id].append(row)
+
+    projected: list[StoredTransaction | Transaction] = []
+    for row in history:
+        if row.source_kind is not SourceKind.BANK_ACCOUNT:
+            continue
+        if row.movement_type is MovementType.EXPENSE:
+            projected.append(row)
+        elif (
+            isinstance(row, StoredTransaction)
+            and row.movement_type is MovementType.TRANSFER
+            and row.linked_invoice_id is not None
+            and row.amount_minor_units < 0
+        ):
+            charges = invoices.get(row.linked_invoice_id, [])
+            expenses = [item for item in charges if item.movement_type is MovementType.EXPENSE]
+            complete = (
+                len(payments[row.linked_invoice_id]) == 1
+                and expenses
+                and not any(item.movement_type is MovementType.PENDING for item in charges)
+                and -sum(item.amount_minor_units for item in expenses) == -row.amount_minor_units
+                and all(item.category for item in expenses)
+            )
+            if complete:
+                projected.extend(
+                    replace(
+                        item,
+                        invoice_month=None,
+                        purchase_on=item.occurred_on,
+                        occurred_on=row.occurred_on,
+                    )
+                    for item in expenses
+                )
+            else:
+                projected.append(
+                    replace(
+                        row,
+                        movement_type=MovementType.EXPENSE,
+                        category=Category("Fatura", "Pagamento não distribuído"),
+                        description="Pagamento de fatura não distribuído",
+                    )
+                )
+    return tuple(projected)
 
 
 def build_spending_trend(
@@ -182,6 +271,7 @@ def top_expenses(
                 category_micro=row.category.micro if row.category else "Revisar",
                 amount_minor_units=-amount,
                 invoice_month=row.invoice_month if isinstance(row, StoredTransaction) else None,
+                purchase_on=row.purchase_on if isinstance(row, StoredTransaction) else None,
             )
         )
     return tuple(
@@ -191,11 +281,15 @@ def top_expenses(
     )
 
 
-def category_highlights(transactions, *, start: date, end: date):
+def category_highlights(transactions, *, start: date, end: date, compare_by_month: bool = False):
     """Return largest net category and largest absolute reduction, in integer cents."""
     duration = (end - start).days + 1
-    previous_start = start - timedelta(days=duration)
     previous_end = start - timedelta(days=1)
+    previous_start = (
+        _shift_month(start, -((end.year - start.year) * 12 + end.month - start.month + 1))
+        if compare_by_month
+        else start - timedelta(days=duration)
+    )
     current: dict[tuple[str, str], int] = defaultdict(int)
     previous: dict[tuple[str, str], int] = defaultdict(int)
     for row in transactions:
@@ -231,6 +325,7 @@ def compare_spending_periods(
     start: date,
     end: date,
     person: str | None = None,
+    compare_by_month: bool = False,
 ) -> PeriodComparison:
     """Compare inclusive current range with the immediately preceding equal day count."""
     if start > end:
@@ -238,7 +333,11 @@ def compare_spending_periods(
     history = tuple(transactions)
     duration = (end - start).days + 1
     previous_end = start - timedelta(days=1)
-    previous_start = previous_end - timedelta(days=duration - 1)
+    previous_start = (
+        _shift_month(start, -((end.year - start.year) * 12 + end.month - start.month + 1))
+        if compare_by_month
+        else previous_end - timedelta(days=duration - 1)
+    )
     current_total = (
         sum(
             point.amount_minor_units
@@ -307,6 +406,12 @@ def _period_key(value: date, granularity: str) -> str:
         return value.strftime("%Y-%m")
     week_start = value - timedelta(days=value.weekday())
     return week_start.isoformat()
+
+
+def _shift_month(value: date, shift: int) -> date:
+    month_number = value.year * 12 + value.month - 1 + shift
+    year, zero_based_month = divmod(month_number, 12)
+    return date(year, zero_based_month + 1, 1)
 
 
 def _report_date(row: StoredTransaction | Transaction) -> date:

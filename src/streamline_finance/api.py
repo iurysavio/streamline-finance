@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
@@ -31,9 +31,11 @@ from streamline_finance.storage import (
 from streamline_finance.ui_summary import (
     build_spending_summary,
     build_spending_trend,
+    cash_flow_transactions,
     compare_spending_periods,
     format_brl,
     in_reporting_range,
+    purchase_view_transactions,
     top_expenses,
 )
 
@@ -88,6 +90,10 @@ class TransactionResponse(BaseModel):
     source_kind: str
     occurred_on: str
     invoice_month: str | None = None
+    invoice_id: int | None = None
+    linked_invoice_id: int | None = None
+    purchase_kind: str | None = None
+    purchase_kind_suggestion: str | None = None
     posted_on: str | None
     category: dict[str, str] | None
 
@@ -218,6 +224,7 @@ class TopExpenseResponse(BaseModel):
     transaction_id: str
     occurred_on: str
     invoice_month: str | None = None
+    purchase_on: str | None = None
     description: str
     person: str
     category_macro: str
@@ -269,6 +276,21 @@ class ImportsResponse(BaseModel):
     imports: list[ImportRecordResponse]
 
 
+class PurchaseKindRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: str = Field(pattern="^(single|installment)$")
+    confirmed: bool
+
+
+class InvoicePaymentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_key: str = Field(min_length=1, max_length=100)
+    transaction_id: str = Field(min_length=1, max_length=200)
+    confirmed: bool
+
+
 def create_app(
     *,
     repository: FinanceRepository | None = None,
@@ -316,6 +338,21 @@ def create_app(
 
     def get_repository(request: Request) -> FinanceRepository:
         return request.app.state.repository
+
+    def report_rows(request: Request, view: str):
+        rows = get_repository(request).list_transactions()
+        if view == "purchase":
+            return purchase_view_transactions(rows)
+        if view == "cash":
+            return cash_flow_transactions(rows)
+        return rows
+
+    def report_dates(rows, view: str, start: date, end: date) -> tuple[date, date]:
+        if view == "purchase" and any(row.invoice_month for row in rows):
+            return start.replace(day=1), date(
+                end.year, end.month, monthrange(end.year, end.month)[1]
+            )
+        return start, end
 
     async def read_upload(file: UploadFile) -> bytes:
         content = await file.read(MAX_UPLOAD_BYTES + 1)
@@ -376,7 +413,7 @@ def create_app(
     async def protect_sensitive_responses(request: Request, call_next):
         response = await call_next(request)
         if request.url.path.startswith(
-            ("/imports", "/transactions", "/payment-candidates", "/categories")
+            ("/imports", "/transactions", "/payment-candidates", "/categories", "/invoices")
         ):
             response.headers["Cache-Control"] = "no-store"
             response.headers["X-Content-Type-Options"] = "nosniff"
@@ -479,6 +516,59 @@ def create_app(
             ]
         )
 
+    @app.get("/invoices")
+    def list_invoices(request: Request):
+        return {
+            "invoices": [
+                {
+                    "batch_id": row.batch_id,
+                    "source_key": row.source_key,
+                    "invoice_month": row.invoice_month,
+                    "person": row.person.value,
+                    "total_minor_units": row.total_minor_units,
+                    "expense_minor_units": row.expense_minor_units,
+                    "pending_count": row.pending_count,
+                    "paid_minor_units": row.paid_minor_units,
+                    "remaining_minor_units": (
+                        row.expense_minor_units - row.paid_minor_units
+                        if row.pending_count == 0
+                        else None
+                    ),
+                }
+                for row in get_repository(request).list_invoices()
+            ]
+        }
+
+    @app.post("/invoices/{invoice_id}/payments")
+    def link_invoice_payment(request: Request, invoice_id: int, body: InvoicePaymentRequest):
+        try:
+            get_repository(request).link_invoice_payment(
+                invoice_id, body.source_key, body.transaction_id, confirm=body.confirmed
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"detail": "Pagamento vinculado à fatura"}
+
+    @app.delete("/invoices/{invoice_id}/payments/{source_key}/{transaction_id}")
+    def unlink_invoice_payment(
+        request: Request,
+        invoice_id: int,
+        source_key: str,
+        transaction_id: str,
+        confirmed: bool = False,
+    ):
+        try:
+            get_repository(request).unlink_invoice_payment(
+                invoice_id, source_key, transaction_id, confirm=confirmed
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"detail": "Vínculo removido"}
+
     @app.get("/transactions", response_model=TransactionsResponse)
     def list_transactions(
         request: Request,
@@ -503,6 +593,24 @@ def create_app(
             )
         ]
         return TransactionsResponse(transactions=[_transaction_response(row) for row in filtered])
+
+    @app.post(
+        "/transactions/{source_key}/{transaction_id}/purchase-kind",
+        response_model=TransactionResponse,
+    )
+    def confirm_purchase_kind(
+        request: Request,
+        source_key: str,
+        transaction_id: str,
+        body: PurchaseKindRequest,
+    ) -> TransactionResponse:
+        try:
+            row = get_repository(request).confirm_purchase_kind(
+                source_key, transaction_id, body.kind, confirm=body.confirmed
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return _transaction_response(row)
 
     @app.get("/transactions/{source_key}/{transaction_id}", response_model=TransactionResponse)
     def get_transaction(
@@ -757,6 +865,7 @@ def create_app(
         request: Request,
         month: Annotated[str, Query(pattern=r"^\d{4}-\d{2}$")],
         person: Person | None = None,
+        view: Literal["invoice", "purchase", "cash"] = "invoice",
     ) -> MonthlySummaryResponse:
         year, month_number = (int(part) for part in month.split("-"))
         if not 1 <= month_number <= 12:
@@ -764,7 +873,7 @@ def create_app(
         # Validate calendar month and preserve project date meaning (date-only, no timezone shift).
         date(year, month_number, monthrange(year, month_number)[1])
         summary = build_spending_summary(
-            get_repository(request).list_transactions(),
+            report_rows(request, view),
             month=month,
             person=person.value if person is not None else None,
         )
@@ -801,12 +910,14 @@ def create_app(
         granularity: Annotated[str, Query(pattern="^(day|week|month)$")],
         dimension: Annotated[str, Query(pattern="^(total|person|macro|micro)$")],
         person: Person | None = None,
+        view: Literal["invoice", "purchase", "cash"] = "invoice",
     ) -> SpendingTrendResponse:
         if start > end:
             raise HTTPException(status_code=422, detail="Data inicial deve ser anterior à final")
-        transactions = get_repository(request).list_transactions()
+        transactions = report_rows(request, view)
         if person is not None:
             transactions = tuple(row for row in transactions if row.person is person)
+        start, end = report_dates(transactions, view, start, end)
         points = build_spending_trend(
             transactions,
             start=start,
@@ -837,10 +948,12 @@ def create_app(
         end: Annotated[date, Query()],
         person: Person | None = None,
         limit: Annotated[int, Query(ge=1, le=100)] = 10,
+        view: Literal["invoice", "purchase", "cash"] = "invoice",
     ) -> TopExpensesResponse:
         if start > end:
             raise HTTPException(status_code=422, detail="Data inicial deve ser anterior à final")
-        transactions = get_repository(request).list_transactions()
+        transactions = report_rows(request, view)
+        start, end = report_dates(transactions, view, start, end)
         expenses = top_expenses(
             transactions,
             start=start,
@@ -857,6 +970,7 @@ def create_app(
                     transaction_id=row.transaction_id,
                     occurred_on=row.occurred_on.isoformat(),
                     invoice_month=row.invoice_month,
+                    purchase_on=row.purchase_on.isoformat() if row.purchase_on else None,
                     description=row.description,
                     person=row.person,
                     category_macro=row.category_macro,
@@ -874,14 +988,18 @@ def create_app(
         start: Annotated[date, Query()],
         end: Annotated[date, Query()],
         person: Person | None = None,
+        view: Literal["invoice", "purchase", "cash"] = "invoice",
     ) -> PeriodComparisonResponse:
         if start > end:
             raise HTTPException(status_code=422, detail="Data inicial deve ser anterior à final")
+        rows = report_rows(request, view)
+        start, end = report_dates(rows, view, start, end)
         comparison = compare_spending_periods(
-            get_repository(request).list_transactions(),
+            rows,
             start=start,
             end=end,
             person=person.value if person else None,
+            compare_by_month=view == "purchase" and any(row.invoice_month for row in rows),
         )
         return PeriodComparisonResponse(
             current_start=comparison.current_start.isoformat(),
@@ -903,12 +1021,15 @@ def create_app(
         start: date | None = None,
         end: date | None = None,
         person: Person | None = None,
+        view: Literal["invoice", "purchase", "cash"] = "invoice",
     ) -> UncategorizedCountResponse:
         if (start is None) != (end is None):
             raise HTTPException(status_code=422, detail="Informe data inicial e final juntas")
         if start is not None and end is not None and start > end:
             raise HTTPException(status_code=422, detail="Data inicial deve ser anterior à final")
-        transactions = get_repository(request).list_transactions()
+        transactions = report_rows(request, view)
+        if start is not None and end is not None:
+            start, end = report_dates(transactions, view, start, end)
         uncategorized = [
             row
             for row in transactions
@@ -999,6 +1120,10 @@ def _transaction_response(transaction) -> TransactionResponse:
         source_kind=transaction.source_kind.value,
         occurred_on=transaction.occurred_on.isoformat(),
         invoice_month=transaction.invoice_month,
+        invoice_id=transaction.invoice_id,
+        linked_invoice_id=transaction.linked_invoice_id,
+        purchase_kind=transaction.purchase_kind,
+        purchase_kind_suggestion=transaction.purchase_kind_suggestion,
         posted_on=transaction.posted_on.isoformat() if transaction.posted_on else None,
         category=_category_response(transaction.category),
     )

@@ -2,7 +2,7 @@
 
 ## Status
 
-Sprint 7 aceita explicitamente e Sprint 8 autorizada pelo usuário. **Primeira etapa implementada: correção individual de natureza e categoria já confirmadas. Sprint 8 não concluída**; a associação pagamento ↔ fatura e a escolha da visão por data da compra/competência continuam pendentes.
+Sprint 7 aceita explicitamente. O usuário aceitou a Sprint 8 e solicitou prosseguir para a próxima sprint. **Conciliação, visões de compra/caixa e revisão de parcelas implementadas tecnicamente e aceitas; a próxima etapa é o plano v1.** A branch atual é `feat/invoice-spending-cashflow-views`; nenhum dado real entrou em testes.
 
 ## Etapa de correção
 
@@ -11,13 +11,24 @@ Sprint 7 aceita explicitamente e Sprint 8 autorizada pelo usuário. **Primeira e
 - Testes de integração usam somente CSV inventado, FastAPI TestClient, AppTest e banco temporário. Cobrem correção de pagamento bancário de despesa para transferência, recalcular gasto sem mexer nas outras compras, bloqueios de confirmação ausente/estado desatualizado, mudança de categoria, reabertura e reimportação idempotente.
 - Operação documentada em `docs/manual/sprint-08-corrections.md`. O banco local do usuário não é usado nos testes nem tem transações modificadas automaticamente.
 
+## Conciliação e visões
+
+- Vínculo explícito e reversível pagamento bancário ↔ fatura, limitado à mesma pessoa e à saída bancária confirmada como Transferência. Um pagamento não pode vincular duas faturas; vários pagamentos podem compor uma fatura. Pagamentos parciais ou faturas incompletamente revisadas são mostrados no caixa como **Pagamento não distribuído**. Uma única quitação integral sem linhas pendentes distribui o valor apenas entre despesas e estornos confirmados e categorizados; linhas confirmadas como Transferência/Entrada da própria fatura são excluídas das categorias e permanecem auditáveis. A soma bruta do CSV e a soma das despesas confirmadas são mostradas separadamente.
+- Classificação humana da despesa do cartão como **à vista** ou **parcela**. C6 sugere à vista somente para o campo literal Única de saídas; sugestões não gravam. Outros lançamentos sem decisão continuam agrupados na competência com alerta. Datas/valores originais não são alterados. A comparação de gastos por compra usa meses completos quando existem parcelas.
+- O painel alterna Gastos por compra e Fluxo de caixa, exibindo os totais e categorias coerentes com a visão. À vista usa dia original; parcela usa competência mensal; caixa usa data efetiva do débito. Gráficos diários/semanais não atribuem um dia inventado às parcelas: apresentam subtotal à parte. API oferece leitura por visão por parâmetro opcional mantendo o contrato anterior como padrão (`invoice`).
+- Cadastro de categoria seleciona macro existente para criar novas micros, reduzindo erros de grafia; pagamentos de fatura corrigidos de Transferência para Despesa exibem aviso de risco de dupla contagem.
+- Análise não duplica o detalhamento em uma tabela de categorias; macro/micro são filtros globais aplicados antes dos cards, comparação, gráfico e tabela de movimentos. Filtros locais da tabela permanecem limitados a ela. Parcelas sem granularidade diária ficam em subtotal, com atalho para mês a mês; eixo Plotly de ponto único usa intervalo e rótulo de calendário.
+- SQLite adiciona duas tabelas sem modificar transações existentes; registros de vínculo e classificação ficam no histórico. Migração e visualização foram testadas somente com bancos e CSVs sintéticos. O importador C6 original não tenta interpretar campos Parcela alterados por editor.
+- Procedimento local e limites em `docs/manual/sprint-08-reconciliation.md`. A classificação manual anterior permanece válida; pagamento só entra no caixa como quitação de cartão depois do vínculo humano.
+
 ## Verificações desta etapa
 
-- `.venv/Scripts/python.exe -m pytest`: **140 testes passaram** em Windows/Python 3.12, incluindo API, AppTest e reabertura do banco sintético.
-- `.venv/Scripts/ruff.exe format --check .`: **60 arquivos formatados**.
-- `.venv/Scripts/ruff.exe check .` e `rtk git diff --check`: passaram.
-- Este checkpoint inclui as correções da Sprint 7 e a primeira etapa da Sprint 8 na branch `feat/card-invoices-reconciliation`; nenhuma transação real foi aberta para teste.
+- `.venv/Scripts/python.exe -m pytest`: **153 testes passaram** no Windows/Python 3.12, incluindo filtros globais, subtotal de parcelas, eixo Plotly de ponto único, pagamentos parciais, estornos, interface, reabertura do banco e reimportação.
+- `.venv/Scripts/ruff.exe format --check .` e `.venv/Scripts/ruff.exe check .`: passaram; **62 arquivos verificados**.
+- `py -3.15 -m uv lock --check --offline` e `rtk git diff --check`: passaram. Dados reais em `data/` continuam ignorados e não foram utilizados como fixtures.
+- Antes de iniciar a API com o esquema aditivo, os processos foram parados e `data/db/` e `data/raw/` receberam cópia privada em `data/backups/`; hashes conferiram com as origens, `PRAGMA integrity_check` e `PRAGMA foreign_key_check` passaram no banco copiado. API e Streamlit foram iniciados em loopback e os endpoints `/health`, `/_stcore/health` e esquema da nova rota foram verificados, sem importar ou imprimir movimentações reais.
+- A branch está disponível para validação em `http://127.0.0.1:8501`. As tabelas novas só armazenam tipo de compra e vínculo pagamento/fatura; nenhum lançamento real foi reclassificado ou vinculado durante a migração. API e UI estão ativas e respondem em loopback.
 
 ## Próximo passo
 
-Validar a correção localmente e continuar o projeto de conciliação da fatura com pagamento e da seleção de critério de data, ainda sujeito aos demais critérios da Sprint 8. Não marcar a Sprint 8 como concluída até esses passos e aceite do usuário.
+Iniciar Sprint 9 — Regras administráveis, plano v1 item 1, em branch própria. As visões e conciliação permanecem disponíveis para validação local; não misturar mudanças da Sprint 9 a esta branch.
