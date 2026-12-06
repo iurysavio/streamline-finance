@@ -29,6 +29,8 @@ def make_demo_transactions() -> tuple[Transaction, ...]:
         for index, (merchant, macro, micro) in enumerate(_MERCHANTS):
             person = _PEOPLE[(index + month_offset) % len(_PEOPLE)]
             day = min(2 + index * 3, 26)
+            if month_offset == 0:
+                day = min(day, date.today().day)
             amount = 1800 + ((month_offset * 319 + index * 127) % 14500)
             rows.append(
                 Transaction(
@@ -74,7 +76,7 @@ def make_demo_transactions() -> tuple[Transaction, ...]:
             amount=Money(-6890),
             movement_type=MovementType.EXPENSE,
             person=Person.SELF,
-            occurred_on=date.today().replace(day=min(12, 26)),
+            occurred_on=date.today().replace(day=min(12, date.today().day)),
             category=None,
             source_kind=SourceKind.CREDIT_CARD,
         )

@@ -2,7 +2,7 @@
 
 ## Status
 
-Sprint 7 aceita explicitamente. O usuário aceitou a Sprint 8 e solicitou prosseguir para a próxima sprint. **Conciliação, visões de compra/caixa e revisão de parcelas implementadas tecnicamente e aceitas; a próxima etapa é o plano v1.** A branch atual é `feat/invoice-spending-cashflow-views`; nenhum dado real entrou em testes.
+Sprint 7 e Sprint 8 aceitas explicitamente pelo usuário. **Conciliação, visões de compra/caixa, revisão de parcelas e correção de transações implementadas e aceitas.** A branch `feat/invoice-spending-cashflow-views` registra o checkpoint.
 
 ## Etapa de correção
 
@@ -18,6 +18,7 @@ Sprint 7 aceita explicitamente. O usuário aceitou a Sprint 8 e solicitou prosse
 - O painel alterna Gastos por compra e Fluxo de caixa, exibindo os totais e categorias coerentes com a visão. À vista usa dia original; parcela usa competência mensal; caixa usa data efetiva do débito. Gráficos diários/semanais não atribuem um dia inventado às parcelas: apresentam subtotal à parte. API oferece leitura por visão por parâmetro opcional mantendo o contrato anterior como padrão (`invoice`).
 - Cadastro de categoria seleciona macro existente para criar novas micros, reduzindo erros de grafia; pagamentos de fatura corrigidos de Transferência para Despesa exibem aviso de risco de dupla contagem.
 - Análise não duplica o detalhamento em uma tabela de categorias; macro/micro são filtros globais aplicados antes dos cards, comparação, gráfico e tabela de movimentos. Filtros locais da tabela permanecem limitados a ela. Parcelas sem granularidade diária ficam em subtotal, com atalho para mês a mês; eixo Plotly de ponto único usa intervalo e rótulo de calendário.
+- Demo limita os lançamentos sintéticos do mês corrente a datas não futuras, mantendo a análise interativa também no primeiro dia do mês.
 - SQLite adiciona duas tabelas sem modificar transações existentes; registros de vínculo e classificação ficam no histórico. Migração e visualização foram testadas somente com bancos e CSVs sintéticos. O importador C6 original não tenta interpretar campos Parcela alterados por editor.
 - Procedimento local e limites em `docs/manual/sprint-08-reconciliation.md`. A classificação manual anterior permanece válida; pagamento só entra no caixa como quitação de cartão depois do vínculo humano.
 
@@ -31,4 +32,4 @@ Sprint 7 aceita explicitamente. O usuário aceitou a Sprint 8 e solicitou prosse
 
 ## Próximo passo
 
-Iniciar Sprint 9 — Regras administráveis, plano v1 item 1, em branch própria. As visões e conciliação permanecem disponíveis para validação local; não misturar mudanças da Sprint 9 a esta branch.
+Sprint 9 — Regras administráveis, plano v1 item 1, está implementada em `feat/category-rules-management`; consulte seu handoff para validação e aceite.
