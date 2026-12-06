@@ -8,6 +8,7 @@ from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from typing import Annotated, Literal
+from uuid import uuid4
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
@@ -109,6 +110,7 @@ class MovementReviewRequest(BaseModel):
     confirmed: bool
     macro: str | None = Field(default=None, min_length=1, max_length=120)
     micro: str | None = Field(default=None, min_length=1, max_length=120)
+    rule_id: str | None = Field(default=None, min_length=1, max_length=100)
 
 
 class ClassificationCorrectionRequest(MovementReviewRequest):
@@ -123,6 +125,7 @@ class CategoryReviewRequest(BaseModel):
     macro: str = Field(min_length=1, max_length=120)
     micro: str = Field(min_length=1, max_length=120)
     confirmed: bool
+    rule_id: str | None = Field(default=None, min_length=1, max_length=100)
 
 
 class CategorizationRuleRequest(BaseModel):
@@ -132,6 +135,22 @@ class CategorizationRuleRequest(BaseModel):
     description: str = Field(min_length=1, max_length=300)
     macro: str = Field(min_length=1, max_length=120)
     micro: str = Field(min_length=1, max_length=120)
+    priority: int = Field(default=0, ge=-1000, le=1000)
+
+
+class CategorizationRuleCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    description: str = Field(min_length=1, max_length=300)
+    macro: str = Field(min_length=1, max_length=120)
+    micro: str = Field(min_length=1, max_length=120)
+    priority: int = Field(default=10, ge=-1000, le=1000)
+    confirmed: bool
+
+
+class CategorizationRuleUpdateRequest(CategorizationRuleCreateRequest):
+    expected_updated_at: str
+    active: bool
 
 
 class CategorySuggestionRequest(BaseModel):
@@ -413,7 +432,14 @@ def create_app(
     async def protect_sensitive_responses(request: Request, call_next):
         response = await call_next(request)
         if request.url.path.startswith(
-            ("/imports", "/transactions", "/payment-candidates", "/categories", "/invoices")
+            (
+                "/imports",
+                "/transactions",
+                "/payment-candidates",
+                "/categories",
+                "/invoices",
+                "/categorization-rules",
+            )
         ):
             response.headers["Cache-Control"] = "no-store"
             response.headers["X-Content-Type-Options"] = "nosniff"
@@ -651,6 +677,7 @@ def create_app(
                     if body.macro is not None and body.micro is not None
                     else None
                 ),
+                rule_id=body.rule_id,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Transação não encontrada") from exc
@@ -750,6 +777,59 @@ def create_app(
             ]
         }
 
+    @app.get("/categorization-rules")
+    def list_categorization_rules(request: Request):
+        return {
+            "rules": [
+                _categorization_rule_response(row)
+                for row in get_repository(request).list_categorization_rules()
+            ]
+        }
+
+    @app.post("/categorization-rules", status_code=201)
+    def create_categorization_rule(request: Request, body: CategorizationRuleCreateRequest):
+        if not body.confirmed:
+            raise HTTPException(status_code=409, detail="Confirme o cadastro da regra")
+        try:
+            row = get_repository(request).add_categorization_rule(
+                CategorizationRule(
+                    f"manual-{uuid4().hex}",
+                    body.description,
+                    Category(body.macro, body.micro),
+                    body.priority,
+                )
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"rule": _categorization_rule_response(row)}
+
+    @app.put("/categorization-rules/{rule_id}")
+    def update_categorization_rule(
+        request: Request, rule_id: str, body: CategorizationRuleUpdateRequest
+    ):
+        if not body.confirmed:
+            raise HTTPException(status_code=409, detail="Confirme a alteração da regra")
+        try:
+            row = get_repository(request).update_categorization_rule(
+                CategorizationRule(
+                    rule_id, body.description, Category(body.macro, body.micro), body.priority
+                ),
+                active=body.active,
+                expected_updated_at=body.expected_updated_at,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Regra não encontrada") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"rule": _categorization_rule_response(row)}
+
+    @app.get("/categorization-rules/{rule_id}/history")
+    def categorization_rule_history(request: Request, rule_id: str):
+        repository = get_repository(request)
+        if not any(rule.rule_id == rule_id for rule in repository.list_categorization_rules()):
+            raise HTTPException(status_code=404, detail="Regra não encontrada")
+        return {"history": repository.list_categorization_rule_history(rule_id)}
+
     @app.get("/categories/registered")
     def list_registered_categories(request: Request):
         return {
@@ -841,6 +921,7 @@ def create_app(
                 transaction_id,
                 Category(body.macro.strip(), body.micro.strip()),
                 confirm=True,
+                rule_id=body.rule_id,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Transação não encontrada") from exc
@@ -1173,9 +1254,23 @@ def _categorization_rules(
                 rule_id=item.rule_id,
                 description=item.description,
                 category=Category(macro=item.macro, micro=item.micro),
+                priority=item.priority,
             )
         )
     return rules
+
+
+def _categorization_rule_response(row):
+    return {
+        "rule_id": row.rule_id,
+        "description": row.description,
+        "macro": row.category.macro,
+        "micro": row.category.micro,
+        "priority": row.priority,
+        "active": row.active,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+    }
 
 
 app = create_app()

@@ -82,6 +82,31 @@ def test_pending_description_suggestions_detect_conflicting_sources() -> None:
     assert suggest_description("Loja Exemplo", rules).status is CategorizationStatus.AMBIGUOUS
 
 
+def test_highest_priority_exact_rule_wins_and_equal_priority_conflict_needs_review():
+    preferred = Category("Casa", "Mercado")
+    lower = Category("Outros", "Revisar")
+    result = suggest_description(
+        "Loja Exemplo",
+        [
+            CategorizationRule("historica", "LOJA EXEMPLO", lower, priority=0),
+            CategorizationRule("manual", "Loja Exemplo", preferred, priority=10),
+        ],
+    )
+    assert result.status is CategorizationStatus.SUGGESTED
+    assert result.suggested_category == preferred
+    assert result.matched_rule_ids == ("manual",)
+
+    conflict = suggest_description(
+        "Loja Exemplo",
+        [
+            CategorizationRule("a", "Loja Exemplo", preferred, priority=10),
+            CategorizationRule("b", "LOJA EXEMPLO", lower, priority=10),
+        ],
+    )
+    assert conflict.status is CategorizationStatus.AMBIGUOUS
+    assert conflict.suggested_category is None
+
+
 def test_unknown_description_requires_review_instead_of_guessing() -> None:
     category = Category(macro="Necessidades básicas", micro="Supermercado")
 

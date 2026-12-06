@@ -107,6 +107,13 @@ def _api_post(path: str, *, data=None, files=None, json=None):
         return None
 
 
+def _api_put(path: str, *, json=None):
+    try:
+        return httpx.put(f"{_api_url()}{path}", json=json, timeout=10.0)
+    except httpx.HTTPError:
+        return None
+
+
 def _api_delete(path: str, **params):
     try:
         return httpx.delete(f"{_api_url()}{path}", params=params, timeout=10.0)
@@ -1004,13 +1011,17 @@ def _render_real_review() -> None:
         if only_uncategorized
         else st.radio(
             "Mostrar",
-            ("Pendentes", "Já revisadas", "Conciliar faturas"),
+            ("Pendentes", "Já revisadas", "Conciliar faturas", "Regras de classificação"),
             horizontal=True,
             key="review_view",
         )
     )
     if view == "Conciliar faturas":
         _render_invoice_reconciliation()
+        return
+    if view == "Regras de classificação":
+        effective_rules = _review_rules()
+        _render_rule_management(st.session_state.get("review_categories", set()), effective_rules)
         return
     st.header(
         "Revisar despesas sem categoria"
@@ -1059,6 +1070,8 @@ def _render_real_review() -> None:
             }[movement_label]
             result = suggest_description(row["description"], historical_rules)
             suggested = result.suggested_category if movement_type == "expense" else None
+            row_key = f"{row['source_key']}-{row['transaction_id']}"
+            suggested_rule_key = f"suggested-rule-{row_key}"
             if movement_type == "expense" and result.status is CategorizationStatus.AMBIGUOUS:
                 st.warning(
                     "Históricos discordam sobre esta descrição; escolha a categoria manualmente."
@@ -1076,6 +1089,7 @@ def _render_real_review() -> None:
                 ):
                     st.session_state[macro_key] = suggested.macro
                     st.session_state[micro_key] = suggested.micro
+                    st.session_state[suggested_rule_key] = result.matched_rule_ids[0]
             macro = micro = None
             if movement_type == "expense":
                 macro, micro = _category_selectors(
@@ -1091,7 +1105,19 @@ def _render_real_review() -> None:
                 path = f"/transactions/{row['source_key']}/{row['transaction_id']}"
                 if only_uncategorized:
                     response = _api_post(
-                        f"{path}/category", json={"confirmed": True, "macro": macro, "micro": micro}
+                        f"{path}/category",
+                        json={
+                            "confirmed": True,
+                            "macro": macro,
+                            "micro": micro,
+                            "rule_id": _selected_rule_provenance(
+                                st.session_state.get(suggested_rule_key),
+                                result,
+                                suggested,
+                                macro,
+                                micro,
+                            ),
+                        },
                     )
                 else:
                     response = _api_post(
@@ -1101,9 +1127,29 @@ def _render_real_review() -> None:
                             "confirmed": True,
                             "macro": macro,
                             "micro": micro,
+                            "rule_id": _selected_rule_provenance(
+                                st.session_state.get(suggested_rule_key),
+                                result,
+                                suggested,
+                                macro,
+                                micro,
+                            ),
                         },
                     )
+                if response is not None and response.status_code == 200:
+                    st.session_state.pop(suggested_rule_key, None)
                 _show_action_result(response, "Natureza salva.")
+
+
+def _selected_rule_provenance(selected_rule_id, result, suggested, macro, micro):
+    if (
+        selected_rule_id is not None
+        and suggested is not None
+        and selected_rule_id in result.matched_rule_ids
+        and (macro, micro) == (suggested.macro, suggested.micro)
+    ):
+        return selected_rule_id
+    return None
 
 
 def _render_confirmed_corrections(rows: list[dict], categories: set[Category]) -> None:
@@ -1425,23 +1471,35 @@ def _render_invoice_reconciliation() -> None:
 
 def _review_rules() -> list[CategorizationRule]:
     response = _api_get("/transactions", movement_type="expense")
-    rules = []
     if response is None or response.status_code != 200:
         st.warning("Histórico da aplicação indisponível; sugestões desativadas.")
         return []
-    else:
-        rules = [
-            CategorizationRule("app-history", row["description"], Category(**row["category"]))
-            for row in response.json()["transactions"]
-            if row["category"] is not None
-        ]
+    transaction_rows = response.json()["transactions"]
+    rules = [
+        CategorizationRule("app-history", row["description"], Category(**row["category"]))
+        for row in transaction_rows
+        if row["category"] is not None
+    ]
+    saved_response = _api_get("/categorization-rules")
+    saved_payload = []
+    if saved_response is not None and saved_response.status_code == 200:
+        saved_payload = saved_response.json()["rules"]
+    st.session_state["saved_categorization_rules"] = saved_payload
+    saved_rules = [
+        CategorizationRule(
+            row["rule_id"],
+            row["description"],
+            Category(row["macro"], row["micro"]),
+            row["priority"],
+        )
+        for row in saved_payload
+        if row["active"]
+    ]
+    categories = {Category(**row["category"]) for row in transaction_rows if row["category"]}
+    categories.update(Category(row["macro"], row["micro"]) for row in saved_payload)
     catalog_response = _api_get("/categories")
-    categories = {
-        Category(**row["category"]) for row in response.json()["transactions"] if row["category"]
-    }
     if catalog_response is not None and catalog_response.status_code == 200:
         categories.update(Category(**row) for row in catalog_response.json()["categories"])
-    st.session_state["review_categories"] = categories
     mapping_confirmed = st.checkbox(
         "Confirmo o mapeamento provisório: Tipo de Fluxo = macro, Fluxo = micro, "
         "Classificação = natureza; Observação contém a descrição para regra exata.",
@@ -1453,7 +1511,6 @@ def _review_rules() -> list[CategorizationRule]:
             "Mapeamento confirmado, mas a planilha não está nos locais conhecidos "
             "data/historical/ ou data/reference/. Nenhum outro local será procurado."
         )
-        return []
     elif mapping_confirmed and workbook_path is not None:
         try:
             loaded = load_expense_rules(
@@ -1488,8 +1545,145 @@ def _review_rules() -> list[CategorizationRule]:
                 )
         except HistoricalRuleError as error:
             st.error(f"Planilha não carregada ({error.code}): {error.message}")
-            return []
-    return rules
+    st.session_state["review_categories"] = categories
+    return [*rules, *saved_rules]
+
+
+def _render_rule_management(
+    categories: set[Category], effective_rules: list[CategorizationRule]
+) -> None:
+    response = _api_get("/categorization-rules")
+    if response is None or response.status_code != 200:
+        st.error("Não foi possível carregar as regras salvas.")
+        return
+    rules = response.json()["rules"]
+    active_ids = {rule["rule_id"] for rule in rules if rule["active"]}
+    by_description: dict[str, list[tuple[str, str, str, int]]] = {}
+    for rule in effective_rules:
+        if rule.rule_id.startswith("manual-") and rule.rule_id not in active_ids:
+            continue
+        key = " ".join(rule.description.casefold().split())
+        by_description.setdefault(key, []).append(
+            (rule.rule_id, rule.category.macro, rule.category.micro, rule.priority)
+        )
+    conflicts = []
+    for description, matches in by_description.items():
+        highest = max(rule[3] for rule in matches)
+        winners = [rule for rule in matches if rule[3] == highest]
+        if len({(rule[1], rule[2]) for rule in winners}) > 1:
+            conflicts.append((description, highest, winners))
+    if conflicts:
+        st.warning(
+            f"{len(conflicts)} descrição(ões) têm regras conflitantes na prioridade máxima; "
+            "não recebem sugestão até você ajustar prioridades ou categorias."
+        )
+        with st.expander("Regras conflitantes"):
+            st.dataframe(
+                [
+                    {
+                        "Descrição": description,
+                        "Prioridade": priority,
+                        "Regra": rule[0],
+                        "Categoria": f"{rule[1]} / {rule[2]}",
+                    }
+                    for description, priority, group in conflicts
+                    for rule in group
+                ],
+                hide_index=True,
+            )
+    st.caption(
+        "Maior prioridade vence. Empates com categorias diferentes não sugerem; "
+        "confirme a precedência ajustando a prioridade."
+    )
+    with st.expander("Cadastrar regra", expanded=not rules):
+        description = st.text_input("Descrição exata normalizada", key="new-rule-description")
+        macro, micro = _category_selectors(categories, "new-rule")
+        priority = st.number_input(
+            "Prioridade (maior número vence)",
+            min_value=-1000,
+            max_value=1000,
+            value=10,
+            step=1,
+            key="new-rule-priority",
+        )
+        confirmed = st.checkbox("Confirmo o cadastro desta regra", key="new-rule-confirm")
+        if st.button(
+            "Salvar regra",
+            disabled=not description.strip() or not macro or not micro or not confirmed,
+            key="new-rule-save",
+        ):
+            result = _api_post(
+                "/categorization-rules",
+                json={
+                    "description": description,
+                    "macro": macro,
+                    "micro": micro,
+                    "priority": priority,
+                    "confirmed": True,
+                },
+            )
+            if result is not None and result.status_code == 201:
+                for key in ("new-rule-description", "new-rule-priority", "new-rule-confirm"):
+                    st.session_state.pop(key, None)
+            _show_action_result(result, "Regra cadastrada.")
+    if not rules:
+        st.info(
+            "Ainda não há regras salvas. Regras da planilha ficam somente nesta sessão "
+            "até serem cadastradas aqui."
+        )
+        return
+    labels = {
+        f"{rule['description']} · {rule['macro']} / {rule['micro']} · "
+        f"prioridade {rule['priority']} · {'ativa' if rule['active'] else 'inativa'}": rule
+        for rule in rules
+    }
+    label = st.selectbox("Regra salva", tuple(labels), key="saved-rule-choice")
+    rule = labels[label]
+    edit_id = rule["rule_id"]
+    if st.session_state.get("editing-rule-id") != edit_id:
+        st.session_state["editing-rule-id"] = edit_id
+        st.session_state["edit-rule-description"] = rule["description"]
+        st.session_state["edit-rule-macro"] = rule["macro"]
+        st.session_state["edit-rule-micro"] = rule["micro"]
+        st.session_state["edit-rule-priority"] = rule["priority"]
+        st.session_state["edit-rule-active"] = rule["active"]
+        st.session_state.pop("edit-rule-confirm", None)
+    description = st.text_input("Descrição da regra", key="edit-rule-description")
+    macro, micro = _category_selectors(categories, f"edit-{edit_id}")
+    priority = st.number_input(
+        "Prioridade", min_value=-1000, max_value=1000, step=1, key="edit-rule-priority"
+    )
+    active_value = st.checkbox("Regra ativa", key="edit-rule-active")
+    confirmed = st.checkbox("Confirmo esta alteração", key="edit-rule-confirm")
+    if st.button("Salvar alterações da regra", disabled=not confirmed or not macro or not micro):
+        result = _api_put(
+            f"/categorization-rules/{edit_id}",
+            json={
+                "description": description,
+                "macro": macro,
+                "micro": micro,
+                "priority": priority,
+                "active": active_value,
+                "expected_updated_at": rule["updated_at"],
+                "confirmed": True,
+            },
+        )
+        if result is not None and result.status_code == 200:
+            for key in (
+                "editing-rule-id",
+                "edit-rule-description",
+                "edit-rule-macro",
+                "edit-rule-micro",
+                "edit-rule-priority",
+                "edit-rule-active",
+                "edit-rule-confirm",
+            ):
+                st.session_state.pop(key, None)
+        _show_action_result(result, "Regra atualizada; alteração registrada no histórico.")
+    history = _api_get(f"/categorization-rules/{edit_id}/history")
+    if history is not None and history.status_code == 200:
+        with st.expander("Histórico da regra"):
+            st.dataframe(history.json()["history"], hide_index=True)
 
 
 def _category_selectors(categories: set[Category], key: str) -> tuple[str | None, str | None]:
@@ -1639,6 +1833,8 @@ def _suggestion_label(description: str, rules: list[CategorizationRule]) -> str:
     sources = []
     if "app-history" in result.matched_rule_ids:
         sources.append("aplicação")
+    if any(rule_id.startswith("manual-") for rule_id in result.matched_rule_ids):
+        sources.append("regra salva")
     if any(rule_id.startswith("history-") for rule_id in result.matched_rule_ids):
         sources.append("planilha")
     category = result.suggested_category
@@ -1648,7 +1844,7 @@ def _suggestion_label(description: str, rules: list[CategorizationRule]) -> str:
 def _show_action_result(response, success_message: str) -> None:
     if response is None:
         _api_offline_message()
-    elif response.status_code == 200:
+    elif response.status_code in (200, 201):
         st.success(success_message)
         st.rerun()
     else:

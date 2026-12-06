@@ -22,6 +22,8 @@ O roteiro de aceite e recuperação do v0 está no [handoff da Sprint 6](docs/ha
 
 Importação de faturas e as duas visões do painel: [manual da Sprint 7](docs/manual/sprint-07-invoices.md) e [conciliação da Sprint 8](docs/manual/sprint-08-reconciliation.md). Status de desenvolvimento em [docs/handoffs/sprint-08/handoff.md](docs/handoffs/sprint-08/handoff.md).
 
+Regras de categoria editáveis e priorizadas: [manual da Sprint 9](docs/manual/sprint-09-rules.md) e [handoff](docs/handoffs/sprint-09/handoff.md).
+
 ## Configuração do OpenCode
 
 Este repositório inclui configuração e exemplos do OpenCode em `.opencode/`:

@@ -140,12 +140,21 @@ def test_review_page_shows_pending_transactions_and_manual_category_confirmation
     from fastapi.testclient import TestClient
 
     from streamline_finance.api import create_app
-    from streamline_finance.domain import Person
+    from streamline_finance.categorization import CategorizationRule
+    from streamline_finance.domain import Category, Person
     from streamline_finance.importers.nubank import preview_nubank_csv
     from streamline_finance.storage import FinanceRepository
 
     sandbox = tempfile.TemporaryDirectory()
     repository = FinanceRepository(Path(sandbox.name) / "data" / "db" / "finance.sqlite3")
+    repository.add_categorization_rule(
+        CategorizationRule(
+            "manual-synthetic-rule",
+            "COMPRA FICTICIA MERCADO EXEMPLO",
+            Category("Necessidades básicas", "Supermercado"),
+            20,
+        )
+    )
     content = (ROOT / "tests" / "fixtures" / "nubank_statement_synthetic.csv").read_bytes()
     repository.confirm_import(
         preview_nubank_csv(
@@ -180,6 +189,7 @@ def test_review_page_shows_pending_transactions_and_manual_category_confirmation
             assert not app.exception
             assert len(app.expander) == 4
             assert any(item.label == "Macro categoria" for item in app.selectbox)
+            assert any("regra salva" in item.value for item in app.info)
             assert any(button.label == "Confirmar natureza e categoria" for button in app.button)
     finally:
         client.close()
@@ -226,6 +236,117 @@ def test_new_microcategory_uses_registered_macro_spelling_in_review(tmp_path, mo
                 Category("Casa", "Mercado"),
                 Category("Casa", "Luz"),
             }
+
+
+def test_rule_management_creates_persistent_priority_rule_from_ui(tmp_path, monkeypatch):
+    import httpx2
+    from fastapi.testclient import TestClient
+
+    from streamline_finance.api import create_app
+    from streamline_finance.domain import Category
+    from streamline_finance.storage import FinanceRepository
+
+    with FinanceRepository(tmp_path / "db" / "finance.sqlite3") as repository:
+        repository.add_category(Category("Casa", "Mercado"))
+        with TestClient(create_app(repository=repository)) as client:
+            monkeypatch.setattr(
+                httpx2,
+                "get",
+                lambda url, **kwargs: client.get(
+                    url.removeprefix("http://127.0.0.1:8000"), params=kwargs.get("params")
+                ),
+            )
+            monkeypatch.setattr(
+                httpx2,
+                "post",
+                lambda url, **kwargs: client.post(
+                    url.removeprefix("http://127.0.0.1:8000"),
+                    json=kwargs.get("json"),
+                    data=kwargs.get("data"),
+                    files=kwargs.get("files"),
+                ),
+            )
+            monkeypatch.setattr(
+                httpx2,
+                "put",
+                lambda url, **kwargs: client.put(
+                    url.removeprefix("http://127.0.0.1:8000"), json=kwargs.get("json")
+                ),
+            )
+            app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=15).run()
+            app.radio(key="data_mode_label").set_value("Meus dados locais").run()
+            app.switch_page("pages/3_Revisar.py").run()
+            app.radio(key="review_view").set_value("Regras de classificação").run()
+            app.text_input(key="new-rule-description").set_value("Loja Exemplo").run()
+            app.selectbox(key="macro-new-rule").select("Casa").run()
+            app.selectbox(key="micro-new-rule").select("Mercado").run()
+            app.number_input(key="new-rule-priority").set_value(20).run()
+            app.checkbox(key="new-rule-confirm").check().run()
+            app.button(key="new-rule-save").click().run()
+            assert not app.exception
+            rules = client.get("/categorization-rules").json()["rules"]
+            assert len(rules) == 1
+            assert rules[0]["description"] == "Loja Exemplo"
+            assert rules[0]["priority"] == 20 and rules[0]["active"]
+
+
+def test_saved_rule_suggestion_records_rule_provenance_on_confirmed_transaction(
+    tmp_path, monkeypatch
+):
+    import httpx2
+    from fastapi.testclient import TestClient
+
+    from streamline_finance.api import create_app
+    from streamline_finance.categorization import CategorizationRule
+    from streamline_finance.domain import Category, Person
+    from streamline_finance.importers.nubank import preview_nubank_csv
+    from streamline_finance.storage import FinanceRepository
+
+    content = (
+        "JasData,Valor,Identificador,Descrição\n03/02/2026,-12.34,synthetic-rule-row,Loja Exemplo\n"
+    ).encode()
+    with FinanceRepository(tmp_path / "data" / "db" / "finance.sqlite3") as repository:
+        repository.add_categorization_rule(
+            CategorizationRule("manual-example", "Loja Exemplo", Category("Casa", "Mercado"), 20)
+        )
+        repository.confirm_import(
+            preview_nubank_csv(content, person=Person.SELF, source_key="rule-source"),
+            source_key="rule-source",
+            content=content,
+        )
+        with TestClient(create_app(repository=repository)) as client:
+            monkeypatch.setattr(
+                httpx2,
+                "get",
+                lambda url, **kwargs: client.get(
+                    url.removeprefix("http://127.0.0.1:8000"), params=kwargs.get("params")
+                ),
+            )
+            monkeypatch.setattr(
+                httpx2,
+                "post",
+                lambda url, **kwargs: client.post(
+                    url.removeprefix("http://127.0.0.1:8000"),
+                    json=kwargs.get("json"),
+                    data=kwargs.get("data"),
+                    files=kwargs.get("files"),
+                ),
+            )
+            app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=15).run()
+            app.radio(key="data_mode_label").set_value("Meus dados locais").run()
+            app.switch_page("pages/3_Revisar.py").run()
+            assert any("Casa / Mercado (regra salva)" in info.value for info in app.info)
+            app.button(key="use-suggestion-rule-source-synthetic-rule-row").click().run()
+            assert app.selectbox(key="macro-rule-source-synthetic-rule-row").value == "Casa"
+            assert app.selectbox(key="micro-rule-source-synthetic-rule-row").value == "Mercado"
+            app.button(key="confirm-type-rule-source-synthetic-rule-row").click().run()
+            assert repository.get_transaction(
+                "synthetic-rule-row", source_key="rule-source"
+            ).category == Category("Casa", "Mercado")
+            assert (
+                repository.list_reviews("rule-source", "synthetic-rule-row")[-1][1]
+                == "categorization_rule:manual-example"
+            )
 
 
 def test_confirmed_history_suggests_for_new_pending_import_without_classifying(

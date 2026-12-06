@@ -97,6 +97,32 @@ def test_category_catalog_migrates_existing_database_and_persists_without_changi
         assert repository.list_transactions() == before
 
 
+def test_categorization_rule_create_edit_disable_and_history_are_audited(tmp_path):
+    from streamline_finance.categorization import CategorizationRule
+
+    database = tmp_path / "data" / "db" / "finance.sqlite3"
+    with FinanceRepository(database) as repository:
+        first = CategorizationRule("manual-1", "Loja Exemplo", Category("Casa", "Mercado"), 0)
+        repository.add_categorization_rule(first)
+        record = repository.list_categorization_rules()[0]
+        changed = CategorizationRule("manual-1", "Loja Exemplo", Category("Lazer", "Delivery"), 20)
+        repository.update_categorization_rule(
+            changed, expected_updated_at=record.updated_at, active=True
+        )
+        updated = repository.list_categorization_rules()[0]
+        with pytest.raises(ValueError, match="changed"):
+            repository.update_categorization_rule(
+                first, expected_updated_at=record.updated_at, active=True
+            )
+        repository.update_categorization_rule(
+            changed, expected_updated_at=updated.updated_at, active=False
+        )
+        assert len(repository.list_categorization_rule_history("manual-1")) == 3
+    with FinanceRepository(database) as repository:
+        assert repository.list_categorization_rules()[0].active is False
+        assert len(repository.list_categorization_rule_history("manual-1")) == 3
+
+
 def test_reimporting_same_file_is_idempotent(tmp_path) -> None:
     with FinanceRepository(tmp_path / "finance.sqlite3") as repository:
         first = repository.confirm_import(

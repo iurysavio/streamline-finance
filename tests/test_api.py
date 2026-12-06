@@ -131,6 +131,49 @@ def test_category_can_only_be_deleted_when_unused_and_requires_confirmation(tmp_
     )
 
 
+def test_persistent_category_rules_require_confirmation_and_keep_edit_history(tmp_path):
+    client, _ = client_for(tmp_path)
+    create = {
+        "description": "Loja Fictícia",
+        "macro": "Casa",
+        "micro": "Mercado",
+        "priority": 0,
+        "confirmed": False,
+    }
+    assert client.post("/categorization-rules", json=create).status_code == 409
+    created = client.post("/categorization-rules", json={**create, "confirmed": True})
+    assert created.status_code == 201
+    rule_id = created.json()["rule"]["rule_id"]
+    assert client.get("/categorization-rules").json()["rules"][0]["active"] is True
+    initial = created.json()["rule"]["updated_at"]
+    change = {
+        "description": "Loja Fictícia",
+        "macro": "Casa",
+        "micro": "Mercado",
+        "priority": 25,
+        "active": True,
+        "expected_updated_at": initial,
+        "confirmed": True,
+    }
+    assert client.put(f"/categorization-rules/{rule_id}", json=change).status_code == 200
+    assert client.put(f"/categorization-rules/{rule_id}", json=change).status_code == 409
+    current = client.get("/categorization-rules").json()["rules"][0]
+    deactivate = {
+        **change,
+        "active": False,
+        "priority": current["priority"],
+        "expected_updated_at": current["updated_at"],
+    }
+    assert (
+        client.put(f"/categorization-rules/{rule_id}", json=deactivate).json()["rule"]["active"]
+        is False
+    )
+    history = client.get(f"/categorization-rules/{rule_id}/history")
+    assert history.status_code == 200
+    assert len(history.json()["history"]) == 3
+    assert history.headers["cache-control"] == "no-store"
+
+
 def test_invalid_preview_returns_safe_errors_and_confirmation_is_rejected(tmp_path) -> None:
     client, repository = client_for(tmp_path)
     preview_response = client.post(

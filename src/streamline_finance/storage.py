@@ -14,6 +14,7 @@ from functools import wraps
 from hashlib import sha256
 from pathlib import Path
 
+from streamline_finance.categorization import CategorizationRule
 from streamline_finance.domain import Category, MovementType, Person, SourceKind, Transaction
 from streamline_finance.importers.nubank import ImportPreview, PreviewTransaction
 
@@ -89,6 +90,17 @@ class StoredInvoice:
     paid_minor_units: int
     expense_minor_units: int
     pending_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class StoredCategorizationRule:
+    rule_id: str
+    description: str
+    category: Category
+    priority: int
+    active: bool
+    created_at: str
+    updated_at: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -530,6 +542,136 @@ class FinanceRepository:
         return tuple(Category(row[0], row[1]) for row in rows)
 
     @_serialized
+    def list_categorization_rules(
+        self, *, active_only: bool = False
+    ) -> tuple[StoredCategorizationRule, ...]:
+        rows = self._connection.execute(
+            "SELECT * FROM categorization_rules "
+            + ("WHERE active = 1 " if active_only else "")
+            + "ORDER BY priority DESC, description COLLATE NOCASE, rule_id"
+        ).fetchall()
+        return tuple(_stored_categorization_rule(row) for row in rows)
+
+    @_serialized
+    def add_categorization_rule(self, rule: CategorizationRule) -> StoredCategorizationRule:
+        rule_id = rule.rule_id.strip()
+        description = rule.description.strip()
+        macro, micro = rule.category.macro.strip(), rule.category.micro.strip()
+        if not rule_id or not description or not macro or not micro:
+            raise ValueError("rule id, description and category are required")
+        if not -1000 <= rule.priority <= 1000:
+            raise ValueError("priority must be between -1000 and 1000")
+        now = _now()
+        current = {
+            "rule_id": rule_id,
+            "description": description,
+            "macro": macro,
+            "micro": micro,
+            "priority": rule.priority,
+            "active": True,
+        }
+        with self._connection:
+            try:
+                self._connection.execute(
+                    "INSERT INTO categorization_rules "
+                    "(rule_id, description, category_macro, category_micro, priority, "
+                    "active, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
+                    (rule_id, description, macro, micro, rule.priority, now, now),
+                )
+            except sqlite3.IntegrityError as error:
+                raise ValueError("rule id already exists") from error
+            self._record_rule_history(rule_id, "created", None, current, now)
+        return next(item for item in self.list_categorization_rules() if item.rule_id == rule_id)
+
+    @_serialized
+    def update_categorization_rule(
+        self,
+        rule: CategorizationRule,
+        *,
+        active: bool,
+        expected_updated_at: str,
+    ) -> StoredCategorizationRule:
+        description = rule.description.strip()
+        macro, micro = rule.category.macro.strip(), rule.category.micro.strip()
+        if not description or not macro or not micro:
+            raise ValueError("description and category are required")
+        if not -1000 <= rule.priority <= 1000:
+            raise ValueError("priority must be between -1000 and 1000")
+        with self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            row = self._connection.execute(
+                "SELECT * FROM categorization_rules WHERE rule_id = ?", (rule.rule_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError("categorization rule not found")
+            if row["updated_at"] != expected_updated_at:
+                raise ValueError("rule changed; reload before saving")
+            previous = _rule_history_value(row)
+            current = {
+                "rule_id": rule.rule_id,
+                "description": description,
+                "macro": macro,
+                "micro": micro,
+                "priority": rule.priority,
+                "active": active,
+            }
+            if all(previous[key] == current[key] for key in current):
+                raise ValueError("rule has not changed")
+            now = _now()
+            cursor = self._connection.execute(
+                "UPDATE categorization_rules SET description = ?, category_macro = ?, "
+                "category_micro = ?, priority = ?, active = ?, updated_at = ? "
+                "WHERE rule_id = ? AND updated_at = ?",
+                (
+                    description,
+                    macro,
+                    micro,
+                    rule.priority,
+                    int(active),
+                    now,
+                    rule.rule_id,
+                    expected_updated_at,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("rule changed; reload before saving")
+            self._record_rule_history(rule.rule_id, "updated", previous, current, now)
+        return next(
+            item for item in self.list_categorization_rules() if item.rule_id == rule.rule_id
+        )
+
+    @_serialized
+    def list_categorization_rule_history(self, rule_id: str) -> tuple[dict[str, object], ...]:
+        rows = self._connection.execute(
+            "SELECT action, previous_json, current_json, changed_at "
+            "FROM categorization_rule_history WHERE rule_id = ? ORDER BY id",
+            (rule_id,),
+        ).fetchall()
+        return tuple(
+            {
+                "action": row["action"],
+                "previous": json.loads(row["previous_json"]) if row["previous_json"] else None,
+                "current": json.loads(row["current_json"]),
+                "changed_at": row["changed_at"],
+            }
+            for row in rows
+        )
+
+    def _record_rule_history(self, rule_id, action, previous, current, changed_at):
+        self._connection.execute(
+            "INSERT INTO categorization_rule_history "
+            "(rule_id, action, previous_json, current_json, changed_at) VALUES (?, ?, ?, ?, ?)",
+            (
+                rule_id,
+                action,
+                json.dumps(previous, ensure_ascii=False, sort_keys=True) if previous else None,
+                json.dumps(current, ensure_ascii=False, sort_keys=True),
+                changed_at,
+            ),
+        )
+
+    @_serialized
     def list_registered_categories(self) -> tuple[tuple[Category, int], ...]:
         rows = self._connection.execute(
             "SELECT c.macro, c.micro, COUNT(t.id) AS usage_count FROM categories c "
@@ -661,6 +803,7 @@ class FinanceRepository:
         *,
         confirm: bool = False,
         category: Category | None = None,
+        rule_id: str | None = None,
     ) -> StoredTransaction:
         """Change a pending movement's nature only after an explicit user confirmation."""
         if not confirm:
@@ -671,6 +814,8 @@ class FinanceRepository:
             raise ValueError("only expenses can be confirmed with an expense category")
         if category is not None and (not category.macro.strip() or not category.micro.strip()):
             raise ValueError("macro and micro category are required")
+        if rule_id is not None and (not rule_id.strip() or len(rule_id) > 100):
+            raise ValueError("categorization rule id is invalid")
         with self._connection:
             cursor = self._connection.execute(
                 """UPDATE transactions
@@ -711,6 +856,20 @@ class FinanceRepository:
                         external_id,
                     ),
                 )
+                if rule_id is not None:
+                    self._connection.execute(
+                        "INSERT INTO transaction_reviews "
+                        "(transaction_id, previous_value, new_value, reviewed_at) "
+                        "VALUES ((SELECT id FROM transactions WHERE source_key = ? "
+                        "AND external_id = ?), ?, ?, ?)",
+                        (
+                            source_key,
+                            external_id,
+                            "categorization_rule:none",
+                            f"categorization_rule:{rule_id}",
+                            _now(),
+                        ),
+                    )
         return self.get_transaction(external_id, source_key=source_key)
 
     @_serialized
@@ -721,11 +880,14 @@ class FinanceRepository:
         category: Category,
         *,
         confirm: bool = False,
+        rule_id: str | None = None,
     ) -> StoredTransaction:
         if not confirm:
             raise ValueError("category changes require confirm=True after human review")
         if not category.macro.strip() or not category.micro.strip():
             raise ValueError("macro and micro category are required")
+        if rule_id is not None and (not rule_id.strip() or len(rule_id) > 100):
+            raise ValueError("categorization rule id is invalid")
         with self._connection:
             row = self._connection.execute(
                 "SELECT id, movement_type FROM transactions "
@@ -751,6 +913,18 @@ class FinanceRepository:
                     _now(),
                 ),
             )
+            if rule_id is not None:
+                self._connection.execute(
+                    "INSERT INTO transaction_reviews "
+                    "(transaction_id, previous_value, new_value, reviewed_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (
+                        row["id"],
+                        "categorization_rule:none",
+                        f"categorization_rule:{rule_id}",
+                        _now(),
+                    ),
+                )
         return self.get_transaction(external_id, source_key=source_key)
 
     @_serialized
@@ -1061,6 +1235,27 @@ class FinanceRepository:
                     PRIMARY KEY (macro, micro)
                 );
 
+                CREATE TABLE IF NOT EXISTS categorization_rules (
+                    rule_id TEXT PRIMARY KEY,
+                    description TEXT NOT NULL,
+                    category_macro TEXT NOT NULL,
+                    category_micro TEXT NOT NULL,
+                    priority INTEGER NOT NULL CHECK (priority BETWEEN -1000 AND 1000),
+                    active INTEGER NOT NULL CHECK (active IN (0, 1)),
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_categorization_rules_description
+                    ON categorization_rules(description COLLATE NOCASE);
+                CREATE TABLE IF NOT EXISTS categorization_rule_history (
+                    id INTEGER PRIMARY KEY,
+                    rule_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    previous_json TEXT,
+                    current_json TEXT NOT NULL,
+                    changed_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS card_invoices (
                     batch_id INTEGER PRIMARY KEY REFERENCES import_batches(id),
                     source_key TEXT NOT NULL,
@@ -1149,6 +1344,29 @@ def _stored_transaction(row: sqlite3.Row) -> StoredTransaction:
     )
 
 
+def _stored_categorization_rule(row: sqlite3.Row) -> StoredCategorizationRule:
+    return StoredCategorizationRule(
+        rule_id=row["rule_id"],
+        description=row["description"],
+        category=Category(row["category_macro"], row["category_micro"]),
+        priority=row["priority"],
+        active=bool(row["active"]),
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _rule_history_value(row: sqlite3.Row) -> dict[str, object]:
+    return {
+        "rule_id": row["rule_id"],
+        "description": row["description"],
+        "macro": row["category_macro"],
+        "micro": row["category_micro"],
+        "priority": row["priority"],
+        "active": bool(row["active"]),
+    }
+
+
 def _looks_like_card_payment(description: str) -> bool:
     normalized = " ".join(description.casefold().split())
     return "fatura" in normalized and "pagamento" in normalized
@@ -1203,4 +1421,4 @@ def _preview_source_kind(preview: ImportPreview) -> SourceKind:
 
 
 def _now() -> str:
-    return datetime.now(UTC).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="microseconds")

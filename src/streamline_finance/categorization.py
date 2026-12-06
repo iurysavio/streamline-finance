@@ -23,6 +23,7 @@ class CategorizationRule:
     rule_id: str
     description: str
     category: Category
+    priority: int = 0
 
     def __post_init__(self) -> None:
         if not self.rule_id.strip():
@@ -80,6 +81,9 @@ def suggest_description(
     matches = tuple(
         rule for rule in rules if _normalize_description(rule.description) == normalized_description
     )
+    if matches:
+        highest_priority = max(rule.priority for rule in matches)
+        matches = tuple(rule for rule in matches if rule.priority == highest_priority)
     rule_ids = tuple(sorted({rule.rule_id for rule in matches}))
     categories = {rule.category for rule in matches}
 
