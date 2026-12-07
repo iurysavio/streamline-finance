@@ -16,6 +16,8 @@ def test_demo_data_is_deterministic_and_contains_multiple_months_people_and_cate
     assert len({row.occurred_on.strftime("%Y-%m") for row in first}) >= 6
     assert {row.person.value for row in first} == {"self", "spouse", "shared"}
     assert {row.movement_type for row in first} >= {MovementType.EXPENSE, MovementType.PENDING}
+    assert any(row.description == "Salário Fictício" for row in first)
+    assert any(row.description == "Transferência Fictícia Recebida" for row in first)
 
 
 def test_demo_review_changes_only_the_passed_in_memory_copy() -> None:
@@ -48,6 +50,6 @@ def test_demo_csv_import_keeps_rows_only_in_memory_and_uses_demo_namespace() -> 
     sandbox = append_demo_import(original, preview.transactions)
 
     assert len(sandbox) == len(original) + 1
-    assert len(original) == 58
+    assert len(original) == 60
     assert sandbox[-1].source_key == "demo-generated"
     assert sandbox[-1].transaction_id == "demo-import-id"

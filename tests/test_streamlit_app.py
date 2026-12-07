@@ -559,6 +559,41 @@ def test_single_point_plotly_axis_uses_calendar_dates_without_subsecond_ticks():
     assert chart.layout.xaxis.range == ("2026-09-03", "2026-09-09")
 
 
+def test_analysis_shows_income_and_transfer_totals_outside_expense_total(monkeypatch):
+    from datetime import date
+    from decimal import Decimal
+
+    import streamline_finance.ui_pages as ui_pages
+    from streamline_finance.domain import Money, MovementType, Person, Transaction
+
+    rows = tuple(
+        Transaction(
+            transaction_id=identifier,
+            source_key="synthetic-bank",
+            description=identifier,
+            amount=Money.from_decimal(Decimal(amount)),
+            movement_type=kind,
+            person=Person.SELF,
+            occurred_on=date.today(),
+            source_kind=ui_pages.SourceKind.BANK_ACCOUNT,
+        )
+        for identifier, amount, kind in (
+            ("salary", "2500.00", MovementType.INCOME),
+            ("sent", "-100.00", MovementType.TRANSFER),
+            ("received", "40.00", MovementType.TRANSFER),
+            ("purchase", "-25.00", MovementType.EXPENSE),
+        )
+    )
+    monkeypatch.setattr(ui_pages, "_transactions_for_mode", lambda: rows)
+    app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=10).run()
+    assert not app.exception
+    metrics = {metric.label: metric.value for metric in app.metric}
+    assert metrics["Gastos confirmados"] == "R$ 25,00"
+    assert metrics["Receitas líquidas"] == "R$ 2.500,00"
+    assert metrics["Transferências recebidas"] == "R$ 40,00"
+    assert metrics["Transferências enviadas"] == "R$ 100,00"
+
+
 def test_demo_category_can_be_deleted_if_unused():
     app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=10).run()
     app.switch_page("pages/3_Revisar.py").run()

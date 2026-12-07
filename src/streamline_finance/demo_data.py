@@ -64,6 +64,8 @@ def make_demo_transactions() -> tuple[Transaction, ...]:
                 ("Compra Exemplo Sem Categoria", -4321, Person.SELF),
                 ("Despesa fictícia sem categoria", -12000, Person.SPOUSE),
                 ("Transferência Fictícia Pendente", -25000, Person.SHARED),
+                ("Salário Fictício", 250000, Person.SELF),
+                ("Transferência Fictícia Recebida", 12500, Person.SHARED),
             ),
             1,
         )

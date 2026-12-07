@@ -38,6 +38,7 @@ from streamline_finance.ui_summary import (
     in_reporting_range,
     purchase_view_transactions,
     spending_by_category,
+    summarize_cash_movements,
     top_expenses,
 )
 
@@ -320,6 +321,28 @@ def render_analysis_page() -> None:
     if all_expenses:
         cards[3].caption(_split_description(all_expenses[0].description)[1])
 
+    movements = summarize_cash_movements(
+        source_transactions,
+        start=selected_dates[0],
+        end=selected_dates[1],
+        person=_person_map()[person_choice].value if person_choice != "Todos" else None,
+        cash_view=cash_view,
+    )
+    if (
+        movements.income_minor_units
+        or movements.transfers_in_minor_units
+        or movements.transfers_out_minor_units
+    ):
+        st.subheader("Receitas e transferências bancárias")
+        movement_cards = st.columns(3)
+        movement_cards[0].metric("Receitas líquidas", format_brl(movements.income_minor_units))
+        movement_cards[1].metric(
+            "Transferências recebidas", format_brl(movements.transfers_in_minor_units)
+        )
+        movement_cards[2].metric(
+            "Transferências enviadas", format_brl(movements.transfers_out_minor_units)
+        )
+
     breakdown = spending_by_category(filtered, start=start, end=end)
     if cash_view and ("Fatura", "Pagamento não distribuído") in breakdown:
         st.warning(
@@ -327,6 +350,24 @@ def render_analysis_page() -> None:
             "sem rateio por categoria."
         )
     if not cash_view:
+        suspected_payments = suspected_card_payment_expenses(
+            source_transactions,
+            start=start,
+            end=end,
+            person=_person_map()[person_choice].value if person_choice != "Todos" else None,
+        )
+        if suspected_payments:
+            st.warning(
+                f"{len(suspected_payments)} pagamento(s) com aparência de fatura ainda "
+                "estão como despesa. A visão por compra pode contar o pagamento "
+                "além das compras do cartão."
+            )
+            if st.button("Revisar pagamentos de fatura", key="review-unlinked-card-payments"):
+                st.session_state["data_mode_label"] = "Meus dados locais"
+                st.session_state["review_view"] = "Já revisadas"
+                st.session_state["correction-search"] = "fatura"
+                st.session_state["correction-kind"] = "Despesa"
+                st.switch_page("pages/3_Revisar.py")
         unknown = sum(
             row.purchase_kind is None
             for row in monthly_invoice_rows
@@ -489,6 +530,22 @@ def uncategorized_expenses(
         and row.category is None
         and in_reporting_range(row, start, end)
         and (person is None or row.person.value == person)
+    )
+
+
+def suspected_card_payment_expenses(
+    transactions, *, start: date, end: date, person: str | None = None
+) -> tuple:
+    return tuple(
+        row
+        for row in transactions
+        if row.movement_type is MovementType.EXPENSE
+        and row.source_kind is SourceKind.BANK_ACCOUNT
+        and getattr(row, "linked_invoice_id", None) is None
+        and in_reporting_range(row, start, end)
+        and (person is None or row.person.value == person)
+        and "pagamento" in " ".join(row.description.casefold().split())
+        and "fatura" in " ".join(row.description.casefold().split())
     )
 
 

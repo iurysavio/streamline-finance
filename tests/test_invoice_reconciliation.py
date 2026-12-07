@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from streamlit.testing.v1 import AppTest
 
 from streamline_finance.api import create_app
+from streamline_finance.domain import Money, MovementType, Person, SourceKind, Transaction
 from streamline_finance.storage import FinanceRepository
 from streamline_finance.ui_summary import (
     build_spending_summary,
@@ -562,6 +563,34 @@ def test_demo_cash_view_has_synthetic_bank_spending_only():
         )
 
     assert 0 < total(cash) < total(rows)
+
+
+def test_purchase_view_flags_confirmed_unlinked_bank_invoice_payment():
+    from streamline_finance.ui_pages import suspected_card_payment_expenses
+
+    payment = Transaction(
+        "synthetic-payment",
+        "Pagamento fatura cartão fictício",
+        Money(-5000),
+        MovementType.EXPENSE,
+        Person.SELF,
+        date(2026, 9, 5),
+        source_key="bank-test",
+        source_kind=SourceKind.BANK_ACCOUNT,
+    )
+    linked_as_transfer = Transaction(
+        "synthetic-linked",
+        "Pagamento fatura cartão fictício",
+        Money(-5000),
+        MovementType.TRANSFER,
+        Person.SELF,
+        date(2026, 9, 5),
+        source_key="bank-test",
+        source_kind=SourceKind.BANK_ACCOUNT,
+    )
+    assert suspected_card_payment_expenses(
+        [payment, linked_as_transfer], start=date(2026, 9, 1), end=date(2026, 9, 30)
+    ) == (payment,)
 
 
 def test_reimport_preserves_payment_link_and_purchase_kind_after_reopen(tmp_path):

@@ -21,4 +21,4 @@ Sprint 8 e Sprint 9 aceitas explicitamente pelo usuário. **Regras administráve
 - Antes de iniciar a API com as tabelas novas, os processos foram parados; `data/db/` e `data/raw/` foram copiados para `data/backups/`. Hashes conferiram com os arquivos originais e `PRAGMA integrity_check`/`foreign_key_check` passaram na cópia. API e UI reiniciaram em loopback e `/categorization-rules` respondeu.
 - Nenhuma linha financeira real foi aberta pelos testes, impressa ou alterada pelo fluxo de regra. A migração adicionou o catálogo e o histórico sem editar transações/categorias existentes.
 
-Próxima sprint autorizada pelo usuário: **Sprint 10 — Receitas e transferências** (plano v1, item 2). Iniciá-la em branch separada a partir do checkpoint desta sprint.
+Próxima sprint autorizada pelo usuário: **Sprint 10 — Receitas e transferências** (plano v1, item 2), em branch separada `feat/income-transfer-reporting`.

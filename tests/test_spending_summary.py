@@ -9,6 +9,7 @@ from streamline_finance.ui_summary import (
     compare_spending_periods,
     format_brl,
     format_variation_percent,
+    summarize_cash_movements,
     top_expenses,
 )
 
@@ -178,6 +179,44 @@ def test_trend_excludes_pending_income_and_transfers() -> None:
     assert len(trend) == 1
     assert trend[0].group == "Todos"
     assert trend[0].amount_minor_units == 1000
+
+
+def test_cash_movements_report_income_and_transfer_directions_without_expensing_transfers():
+    rows = [
+        transaction("salary", 350000, MovementType.INCOME, "self", "2026-02-02", None, None),
+        transaction(
+            "transfer-out", -12500, MovementType.TRANSFER, "self", "2026-02-03", None, None
+        ),
+        transaction("transfer-in", 12500, MovementType.TRANSFER, "self", "2026-02-04", None, None),
+        transaction("expense", -8000, MovementType.EXPENSE, "self", "2026-02-05", "N", "M"),
+    ]
+    totals = summarize_cash_movements(
+        rows, start=date(2026, 2, 1), end=date(2026, 2, 28), person="self"
+    )
+    assert (
+        totals.income_minor_units,
+        totals.transfers_in_minor_units,
+        totals.transfers_out_minor_units,
+    ) == (350000, 12500, 12500)
+    assert build_spending_summary(rows, month="2026-02").total_minor_units == 8000
+
+
+def test_cash_movement_view_does_not_show_linked_invoice_payment_as_transfer_again():
+    from dataclasses import replace
+
+    payment = replace(
+        transaction("payment", -9000, MovementType.TRANSFER, "self", "2026-02-05", None, None),
+        source_kind=SourceKind.BANK_ACCOUNT,
+    )
+    linked = replace(payment, linked_invoice_id=7)
+    all_cash_movements = summarize_cash_movements(
+        [linked], start=date(2026, 2, 1), end=date(2026, 2, 28), cash_view=False
+    )
+    cash_view_movements = summarize_cash_movements(
+        [linked], start=date(2026, 2, 1), end=date(2026, 2, 28), cash_view=True
+    )
+    assert all_cash_movements.transfers_out_minor_units == 9000
+    assert cash_view_movements.transfers_out_minor_units == 0
 
 
 def test_top_expenses_returns_largest_outflows_in_period_and_skips_refunds() -> None:

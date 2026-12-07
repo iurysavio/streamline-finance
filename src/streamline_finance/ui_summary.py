@@ -52,6 +52,13 @@ class PeriodComparison:
     variation_percent: float | None
 
 
+@dataclass(frozen=True, slots=True)
+class CashMovementSummary:
+    income_minor_units: int
+    transfers_in_minor_units: int
+    transfers_out_minor_units: int
+
+
 def purchase_view_transactions(
     transactions: Iterable[StoredTransaction | Transaction],
 ) -> tuple[StoredTransaction | Transaction, ...]:
@@ -82,6 +89,36 @@ def spending_by_category(
         )
         totals[key] -= amount
     return dict(totals)
+
+
+def summarize_cash_movements(
+    transactions: Iterable[StoredTransaction | Transaction],
+    *,
+    start: date,
+    end: date,
+    person: str | None = None,
+    cash_view: bool = False,
+) -> CashMovementSummary:
+    """Summarize bank income and transfers separately from expenses."""
+    income = transfers_in = transfers_out = 0
+    for row in transactions:
+        if row.source_kind is not SourceKind.BANK_ACCOUNT or not start <= row.occurred_on <= end:
+            continue
+        if person is not None and row.person.value != person:
+            continue
+        if cash_view and isinstance(row, StoredTransaction) and row.linked_invoice_id is not None:
+            continue
+        amount = (
+            row.amount_minor_units if isinstance(row, StoredTransaction) else row.amount.minor_units
+        )
+        if row.movement_type.value == "income":
+            income += amount
+        elif row.movement_type.value == "transfer":
+            if amount > 0:
+                transfers_in += amount
+            elif amount < 0:
+                transfers_out += -amount
+    return CashMovementSummary(income, transfers_in, transfers_out)
 
 
 def cash_flow_transactions(

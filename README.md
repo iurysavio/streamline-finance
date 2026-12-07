@@ -24,6 +24,10 @@ Importação de faturas e as duas visões do painel: [manual da Sprint 7](docs/m
 
 Regras de categoria editáveis e priorizadas: [manual da Sprint 9](docs/manual/sprint-09-rules.md) e [handoff](docs/handoffs/sprint-09/handoff.md).
 
+Receitas, transferências e caixa: [handoff da Sprint 10](docs/handoffs/sprint-10/handoff.md).
+
+Orçamentos mensais: planejamento em [v1](docs/plans/v1.md), Sprint 11 — implementação ainda não iniciada.
+
 ## Configuração do OpenCode
 
 Este repositório inclui configuração e exemplos do OpenCode em `.opencode/`:
