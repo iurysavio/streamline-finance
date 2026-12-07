@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from streamline_finance.categorization import (
     CategorizationRule,
@@ -310,6 +310,22 @@ class InvoicePaymentRequest(BaseModel):
     confirmed: bool
 
 
+class BudgetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    month: str = Field(pattern=r"^\d{4}-\d{2}$")
+    person: Person | None = None
+    macro: str | None = Field(default=None, min_length=1, max_length=120)
+    micro: str | None = Field(default=None, min_length=1, max_length=120)
+    amount_minor_units: StrictInt = Field(gt=0, le=9223372036854775807)
+    confirmed: bool
+
+
+class BudgetUpdateRequest(BudgetRequest):
+    expected_updated_at: str
+    active: bool
+
+
 def create_app(
     *,
     repository: FinanceRepository | None = None,
@@ -438,6 +454,7 @@ def create_app(
                 "/payment-candidates",
                 "/categories",
                 "/invoices",
+                "/budgets",
                 "/categorization-rules",
             )
         ):
@@ -594,6 +611,62 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"detail": "Vínculo removido"}
+
+    @app.get("/budgets")
+    def list_budgets(request: Request, month: str | None = None):
+        if month is not None:
+            try:
+                if len(month) != 7 or month[4] != "-":
+                    raise ValueError
+                date.fromisoformat(f"{month}-01")
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail="Mês deve usar AAAA-MM válido") from exc
+        return {
+            "budgets": [
+                _budget_response(row) for row in get_repository(request).list_budgets(month=month)
+            ]
+        }
+
+    @app.post("/budgets", status_code=201)
+    def create_budget(request: Request, body: BudgetRequest):
+        if not body.confirmed:
+            raise HTTPException(status_code=409, detail="Confirme a criação do orçamento")
+        if (body.macro is None) != (body.micro is None):
+            raise HTTPException(status_code=422, detail="Informe macro e microcategoria juntas")
+        try:
+            budget = get_repository(request).add_budget(
+                month=body.month,
+                person=body.person,
+                category=(Category(body.macro, body.micro) if body.macro is not None else None),
+                amount_minor_units=body.amount_minor_units,
+                confirm=True,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"budget": _budget_response(budget)}
+
+    @app.put("/budgets/{budget_id}")
+    def update_budget(request: Request, budget_id: int, body: BudgetUpdateRequest):
+        if not body.confirmed:
+            raise HTTPException(status_code=409, detail="Confirme a alteração do orçamento")
+        if (body.macro is None) != (body.micro is None):
+            raise HTTPException(status_code=422, detail="Informe macro e microcategoria juntas")
+        try:
+            budget = get_repository(request).update_budget(
+                budget_id,
+                month=body.month,
+                person=body.person,
+                category=(Category(body.macro, body.micro) if body.macro is not None else None),
+                amount_minor_units=body.amount_minor_units,
+                active=body.active,
+                expected_updated_at=body.expected_updated_at,
+                confirm=True,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Orçamento não encontrado") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"budget": _budget_response(budget)}
 
     @app.get("/transactions", response_model=TransactionsResponse)
     def list_transactions(
@@ -1267,6 +1340,20 @@ def _categorization_rule_response(row):
         "macro": row.category.macro,
         "micro": row.category.micro,
         "priority": row.priority,
+        "active": row.active,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+    }
+
+
+def _budget_response(row):
+    return {
+        "budget_id": row.budget_id,
+        "month": row.month,
+        "person": row.person.value if row.person else None,
+        "macro": row.category.macro if row.category else None,
+        "micro": row.category.micro if row.category else None,
+        "amount_minor_units": row.amount_minor_units,
         "active": row.active,
         "created_at": row.created_at,
         "updated_at": row.updated_at,

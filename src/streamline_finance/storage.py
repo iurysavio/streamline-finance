@@ -104,6 +104,18 @@ class StoredCategorizationRule:
 
 
 @dataclass(frozen=True, slots=True)
+class StoredBudget:
+    budget_id: int
+    month: str
+    person: Person | None
+    category: Category | None
+    amount_minor_units: int
+    active: bool
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True, slots=True)
 class PaymentCandidate:
     candidate_id: int
     expense_transaction_id: str
@@ -670,6 +682,110 @@ class FinanceRepository:
                 changed_at,
             ),
         )
+
+    @_serialized
+    def list_budgets(self, *, month: str | None = None) -> tuple[StoredBudget, ...]:
+        query = "SELECT * FROM budgets"
+        parameters = ()
+        if month is not None:
+            query += " WHERE month = ?"
+            parameters = (month,)
+        query += " ORDER BY month DESC, scope_key"
+        return tuple(
+            _stored_budget(row) for row in self._connection.execute(query, parameters).fetchall()
+        )
+
+    @_serialized
+    def add_budget(
+        self,
+        *,
+        month: str,
+        person: Person | None,
+        category: Category | None,
+        amount_minor_units: int,
+        confirm: bool = False,
+    ) -> StoredBudget:
+        _validate_budget(month, person, category, amount_minor_units, confirm)
+        if category:
+            category = Category(" ".join(category.macro.split()), " ".join(category.micro.split()))
+        scope_key = _budget_scope_key(person, category)
+        now = _now()
+        with self._connection:
+            try:
+                cursor = self._connection.execute(
+                    "INSERT INTO budgets (month, scope_key, person, category_macro, "
+                    "category_micro, amount_minor_units, active, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)",
+                    (
+                        month,
+                        scope_key,
+                        person.value if person else None,
+                        category.macro if category else None,
+                        category.micro if category else None,
+                        amount_minor_units,
+                        now,
+                        now,
+                    ),
+                )
+            except sqlite3.IntegrityError as error:
+                raise ValueError("budget scope already exists for this month") from error
+        return self.get_budget(cursor.lastrowid)
+
+    @_serialized
+    def get_budget(self, budget_id: int) -> StoredBudget:
+        row = self._connection.execute(
+            "SELECT * FROM budgets WHERE id = ?", (budget_id,)
+        ).fetchone()
+        if row is None:
+            raise KeyError("budget not found")
+        return _stored_budget(row)
+
+    @_serialized
+    def update_budget(
+        self,
+        budget_id: int,
+        *,
+        month: str,
+        person: Person | None,
+        category: Category | None,
+        amount_minor_units: int,
+        active: bool,
+        expected_updated_at: str,
+        confirm: bool = False,
+    ) -> StoredBudget:
+        _validate_budget(month, person, category, amount_minor_units, confirm)
+        if category:
+            category = Category(" ".join(category.macro.split()), " ".join(category.micro.split()))
+        now = _now()
+        try:
+            with self._connection:
+                cursor = self._connection.execute(
+                    "UPDATE budgets SET month = ?, scope_key = ?, person = ?, category_macro = ?, "
+                    "category_micro = ?, amount_minor_units = ?, active = ?, updated_at = ? "
+                    "WHERE id = ? AND updated_at = ?",
+                    (
+                        month,
+                        _budget_scope_key(person, category),
+                        person.value if person else None,
+                        category.macro if category else None,
+                        category.micro if category else None,
+                        amount_minor_units,
+                        int(active),
+                        now,
+                        budget_id,
+                        expected_updated_at,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    exists = self._connection.execute(
+                        "SELECT 1 FROM budgets WHERE id = ?", (budget_id,)
+                    ).fetchone()
+                    if exists is None:
+                        raise KeyError("budget not found")
+                    raise ValueError("budget changed; reload before saving")
+        except sqlite3.IntegrityError as error:
+            raise ValueError("budget scope already exists for this month") from error
+        return self.get_budget(budget_id)
 
     @_serialized
     def list_registered_categories(self) -> tuple[tuple[Category, int], ...]:
@@ -1256,6 +1372,25 @@ class FinanceRepository:
                     changed_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS budgets (
+                    id INTEGER PRIMARY KEY,
+                    month TEXT NOT NULL,
+                    scope_key TEXT NOT NULL,
+                    person TEXT CHECK (person IN ('self', 'spouse', 'shared')),
+                    category_macro TEXT,
+                    category_micro TEXT,
+                    amount_minor_units INTEGER NOT NULL CHECK (amount_minor_units > 0),
+                    active INTEGER NOT NULL CHECK (active IN (0, 1)),
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    CHECK (
+                        (category_macro IS NULL AND category_micro IS NULL)
+                        OR (category_macro IS NOT NULL AND category_micro IS NOT NULL)
+                    )
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_budgets_active_month_scope
+                    ON budgets(month, scope_key) WHERE active = 1;
+
                 CREATE TABLE IF NOT EXISTS card_invoices (
                     batch_id INTEGER PRIMARY KEY REFERENCES import_batches(id),
                     source_key TEXT NOT NULL,
@@ -1365,6 +1500,62 @@ def _rule_history_value(row: sqlite3.Row) -> dict[str, object]:
         "priority": row["priority"],
         "active": bool(row["active"]),
     }
+
+
+def _budget_scope_key(person: Person | None, category: Category | None) -> str:
+    return json.dumps(
+        [
+            person.value if person else None,
+            category.macro if category else None,
+            category.micro if category else None,
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def _validate_budget(
+    month: str,
+    person: Person | None,
+    category: Category | None,
+    amount_minor_units: int,
+    confirm: bool,
+) -> None:
+    if not confirm:
+        raise ValueError("explicit budget confirmation required")
+    if len(month) != 7 or month[4] != "-":
+        raise ValueError("month must use YYYY-MM format")
+    try:
+        date.fromisoformat(f"{month}-01")
+    except ValueError as error:
+        raise ValueError("month must be a real calendar month") from error
+    if person is not None and not isinstance(person, Person):
+        raise ValueError("budget person is invalid")
+    if category is not None and (not category.macro.strip() or not category.micro.strip()):
+        raise ValueError("budget category requires macro and micro")
+    if isinstance(amount_minor_units, bool) or not isinstance(amount_minor_units, int):
+        raise TypeError("budget must be integer cents")
+    if amount_minor_units <= 0:
+        raise ValueError("budget amount must be positive")
+    if amount_minor_units > 9223372036854775807:
+        raise ValueError("budget amount exceeds SQLite integer range")
+
+
+def _stored_budget(row: sqlite3.Row) -> StoredBudget:
+    return StoredBudget(
+        budget_id=row["id"],
+        month=row["month"],
+        person=Person(row["person"]) if row["person"] else None,
+        category=(
+            Category(row["category_macro"], row["category_micro"])
+            if row["category_macro"] is not None
+            else None
+        ),
+        amount_minor_units=row["amount_minor_units"],
+        active=bool(row["active"]),
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
 
 
 def _looks_like_card_payment(description: str) -> bool:

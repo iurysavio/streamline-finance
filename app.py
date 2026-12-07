@@ -33,6 +33,13 @@ def _navigation():
             url_path="revisar",
             help=("Confirme natureza e categoria pendentes. Sugestões nunca se aplicam sozinhas."),
         ),
+        st.Page(
+            "pages/4_Orçamentos.py",
+            title="Orçamentos",
+            icon=":material/savings:",
+            url_path="orcamentos",
+            help="Compare limites mensais com despesas confirmadas, por compra e por caixa.",
+        ),
     ]
     st.sidebar.divider()
     return st.navigation(pages, position="sidebar", expanded=True)

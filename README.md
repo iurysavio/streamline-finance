@@ -26,7 +26,9 @@ Regras de categoria editáveis e priorizadas: [manual da Sprint 9](docs/manual/s
 
 Receitas, transferências e caixa: [handoff da Sprint 10](docs/handoffs/sprint-10/handoff.md).
 
-Orçamentos mensais: planejamento em [v1](docs/plans/v1.md), Sprint 11 — implementação ainda não iniciada.
+Orçamentos mensais (Sprint 11): [manual](docs/manual/sprint-11-budgets.md) e [handoff](docs/handoffs/sprint-11/handoff.md).
+
+Próxima etapa: revisão em lote e automação segura (Sprint 12), conforme [plano v1](docs/plans/v1.md).
 
 ## Configuração do OpenCode
 

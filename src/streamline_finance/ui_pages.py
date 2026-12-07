@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import re
 from calendar import monthrange
 from datetime import date, timedelta
+from decimal import Decimal
 from difflib import get_close_matches
 from pathlib import Path
 
@@ -23,13 +25,14 @@ from streamline_finance.demo_data import (
     make_demo_transactions,
     review_demo_transaction,
 )
-from streamline_finance.domain import Category, MovementType, Person, SourceKind, Transaction
+from streamline_finance.domain import Category, Money, MovementType, Person, SourceKind, Transaction
 from streamline_finance.importers.nubank import preview_nubank_csv
 from streamline_finance.rules import HistoricalRuleError, load_expense_rules
 from streamline_finance.storage import StoredTransaction
 from streamline_finance.ui_summary import (
     PeriodComparison,
     SpendingTrendPoint,
+    budget_actual,
     build_spending_trend,
     cash_flow_transactions,
     category_highlights,
@@ -1921,6 +1924,268 @@ def _safe_error(error: dict[str, object]) -> str:
     line = error.get("line_number")
     suffix = f" — linha {line}" if line is not None else ""
     return f"{error.get('message', 'Erro de validação')}{suffix}"
+
+
+def _budget_amount_to_cents(value: str) -> int:
+    text = value.strip()
+    if not re.fullmatch(r"\d+(?:[,.]\d{1,2})?", text):
+        raise ValueError("Use valor em reais, por exemplo 1250,00; sem separador de milhares.")
+    amount = Money.from_decimal(Decimal(text.replace(",", ".")))
+    if amount.minor_units <= 0:
+        raise ValueError("O limite mensal deve ser positivo.")
+    return amount.minor_units
+
+
+def _budget_scope_label(budget: dict) -> str:
+    parts = []
+    if budget["person"]:
+        parts.append(_person_label(budget["person"]))
+    if budget["macro"] and budget["micro"]:
+        parts.append(f"{budget['macro']} / {budget['micro']}")
+    return " · ".join(parts) if parts else "Casa inteira"
+
+
+def _budget_scope_fields(prefix: str, categories: set[Category], initial: dict | None = None):
+    scopes = ("Casa inteira", "Pessoa", "Categoria", "Pessoa + categoria")
+    if initial is None:
+        scope_index = 0
+    elif initial["person"] and initial["macro"]:
+        scope_index = 3
+    elif initial["person"]:
+        scope_index = 1
+    elif initial["macro"]:
+        scope_index = 2
+    else:
+        scope_index = 0
+    scope = st.selectbox("Aplicar orçamento a", scopes, index=scope_index, key=f"{prefix}-scope")
+    person = None
+    if scope in {"Pessoa", "Pessoa + categoria"}:
+        person_labels = tuple(_person_map())
+        initial_person = (
+            _person_label(initial["person"]) if initial and initial["person"] else person_labels[0]
+        )
+        if initial is not None:
+            st.session_state.setdefault(f"{prefix}-person", initial_person)
+        person_label = st.selectbox(
+            "Pessoa",
+            person_labels,
+            index=person_labels.index(initial_person),
+            key=f"{prefix}-person",
+        )
+        person = _person_map()[person_label].value
+    category = None
+    if scope in {"Categoria", "Pessoa + categoria"}:
+        macros = sorted({item.macro for item in categories})
+        initial_macro = initial["macro"] if initial and initial["macro"] else None
+        if initial_macro in macros:
+            st.session_state.setdefault(f"{prefix}-macro", initial_macro)
+        macro = st.selectbox(
+            "Macrocategoria",
+            macros,
+            index=macros.index(initial_macro) if initial_macro in macros else None,
+            placeholder="Selecione",
+            key=f"{prefix}-macro",
+        )
+        micros = sorted({item.micro for item in categories if item.macro == macro})
+        initial_micro = initial["micro"] if initial and initial["micro"] else None
+        previous_macro_key = f"{prefix}-previous-macro"
+        if st.session_state.get(previous_macro_key) != macro:
+            st.session_state.pop(f"{prefix}-micro", None)
+            st.session_state[previous_macro_key] = macro
+        if initial_micro in micros:
+            st.session_state.setdefault(f"{prefix}-micro", initial_micro)
+        micro = st.selectbox(
+            "Microcategoria",
+            micros,
+            index=micros.index(initial_micro) if initial_micro in micros else None,
+            placeholder="Selecione",
+            key=f"{prefix}-micro",
+        )
+        category = Category(macro, micro) if macro and micro else None
+    return scope, person, category
+
+
+def render_budget_page() -> None:
+    st.title("Orçamentos mensais")
+    if _mode() == "demo":
+        st.info(
+            "Orçamentos ficam associados aos dados locais. Selecione **Meus dados locais**; "
+            "a Demo permanece descartável e não grava limites no SQLite."
+        )
+        return
+    transactions = _real_transactions()
+    if transactions is None:
+        return
+    categories = {row.category for row in transactions if row.category is not None}
+    category_response = _api_get("/categories")
+    if category_response is not None and category_response.status_code == 200:
+        categories.update(Category(**row) for row in category_response.json()["categories"])
+    month_day = st.date_input(
+        "Mês do orçamento", value=date.today().replace(day=1), key="budget-month"
+    )
+    month = month_day.strftime("%Y-%m")
+    response = _api_get("/budgets", month=month)
+    if response is None or response.status_code != 200:
+        st.error("Não foi possível carregar os orçamentos locais.")
+        return
+    budgets = response.json()["budgets"]
+    with st.expander("Criar orçamento"):
+        new_scope, person, category = _budget_scope_fields("budget-new", categories)
+        amount_text = st.text_input(
+            "Limite mensal (R$)", key="budget-amount-new", placeholder="1250,00"
+        )
+        confirmed = st.checkbox("Confirmo a criação deste orçamento", key="budget-confirm-new")
+        amount_minor_units = None
+        if amount_text:
+            try:
+                amount_minor_units = _budget_amount_to_cents(amount_text)
+            except ValueError as error:
+                st.warning(str(error))
+        needs_category = new_scope in {"Categoria", "Pessoa + categoria"}
+        ready = (
+            amount_minor_units is not None
+            and confirmed
+            and (not needs_category or category is not None)
+        )
+        if st.button("Criar orçamento", disabled=not ready, key="budget-create"):
+            scope = st.session_state["budget-new-scope"]
+            person_value = person if scope in {"Pessoa", "Pessoa + categoria"} else None
+            response = _api_post(
+                "/budgets",
+                json={
+                    "month": month,
+                    "person": person_value,
+                    "macro": category.macro if category else None,
+                    "micro": category.micro if category else None,
+                    "amount_minor_units": amount_minor_units,
+                    "confirmed": True,
+                },
+            )
+            if response is not None and response.status_code == 201:
+                for key in ("budget-amount-new", "budget-confirm-new"):
+                    st.session_state.pop(key, None)
+            _show_action_result(response, "Orçamento criado.")
+    if not budgets:
+        st.info(f"Nenhum orçamento cadastrado para {month}.")
+    if budgets:
+        rows = []
+        for budget in budgets:
+            kwargs = {
+                "person": budget["person"],
+                "macro": budget["macro"],
+                "micro": budget["micro"],
+            }
+            purchase = budget_actual(transactions, month=month, view="purchase", **kwargs)
+            cash = budget_actual(transactions, month=month, view="cash", **kwargs)
+            remaining_purchase = budget["amount_minor_units"] - purchase.amount_minor_units
+            remaining_cash = budget["amount_minor_units"] - cash.amount_minor_units
+            rows.append(
+                {
+                    "Escopo": _budget_scope_label(budget),
+                    "Estado": "Ativo" if budget["active"] else "Desativado",
+                    "Limite": format_brl(budget["amount_minor_units"]),
+                    "Realizado — compra": format_brl(purchase.amount_minor_units),
+                    "Saldo — compra": format_brl(remaining_purchase),
+                    "Realizado — caixa": format_brl(cash.amount_minor_units),
+                    "Saldo — caixa": format_brl(remaining_cash),
+                }
+            )
+        st.subheader(f"Limites e realizado — {month}")
+        st.dataframe(rows, hide_index=True, width="stretch")
+        pending_count = budget_actual(transactions, month=month, view="purchase").pending_count
+        st.caption(
+            f"Pendências fora do realizado: {pending_count}. "
+            "Movimentos pendentes não são atribuídos "
+            "a orçamentos por categoria."
+        )
+        st.caption(
+            "Cada escopo é acompanhado separadamente; orçamentos sobrepostos não se somam. "
+            "Meses independentes, sem carry-over. Pendências não entram no realizado."
+        )
+        overall_cash = budget_actual(transactions, month=month, view="cash")
+        if overall_cash.unallocated_minor_units:
+            st.warning(
+                f"Pagamento de fatura ainda não distribuído por categoria: "
+                f"{format_brl(overall_cash.unallocated_minor_units)}."
+            )
+    if not budgets:
+        return
+    with st.expander("Editar ou desativar orçamento"):
+        labels = {
+            f"{_budget_scope_label(row)} · {row['amount_minor_units']} centavos · "
+            f"{'ativo' if row['active'] else 'inativo'}": row
+            for row in budgets
+        }
+        label = st.selectbox("Orçamento", tuple(labels), key="budget-edit-choice")
+        selected = labels[label]
+        budget_id = selected["budget_id"]
+        state_id_key = "budget-edit-state-id"
+        if st.session_state.get(state_id_key) != budget_id:
+            st.session_state[state_id_key] = budget_id
+            st.session_state["budget-edit-month"] = date.fromisoformat(f"{selected['month']}-01")
+            edit_scope = (
+                "Pessoa + categoria"
+                if selected["person"] and selected["macro"]
+                else "Pessoa"
+                if selected["person"]
+                else "Categoria"
+                if selected["macro"]
+                else "Casa inteira"
+            )
+            st.session_state["budget-edit-scope"] = edit_scope
+            if selected["person"]:
+                st.session_state["budget-edit-person"] = _person_label(selected["person"])
+            if selected["macro"]:
+                st.session_state["budget-edit-macro"] = selected["macro"]
+                st.session_state["budget-edit-micro"] = selected["micro"]
+                st.session_state["budget-edit-previous-macro"] = selected["macro"]
+            st.session_state["budget-edit-amount"] = format_minor_input(
+                selected["amount_minor_units"]
+            )
+            st.session_state["budget-edit-active"] = selected["active"]
+            st.session_state.pop("budget-edit-confirm", None)
+        edit_month = st.date_input("Mês", key="budget-edit-month")
+        edit_scope, edit_person, edit_category = _budget_scope_fields(
+            "budget-edit", categories, initial=selected
+        )
+        edit_amount_text = st.text_input("Limite (R$)", key="budget-edit-amount")
+        edit_active = st.checkbox("Orçamento ativo", key="budget-edit-active")
+        edit_confirmed = st.checkbox("Confirmo esta alteração", key="budget-edit-confirm")
+        try:
+            edit_amount = _budget_amount_to_cents(edit_amount_text)
+            valid_amount = True
+        except ValueError as error:
+            st.warning(str(error))
+            edit_amount = 0
+            valid_amount = False
+        edit_needs_category = edit_scope in {"Categoria", "Pessoa + categoria"}
+        if st.button(
+            "Salvar orçamento",
+            disabled=not edit_confirmed
+            or not valid_amount
+            or (edit_needs_category and edit_category is None),
+        ):
+            response = _api_put(
+                f"/budgets/{budget_id}",
+                json={
+                    "month": edit_month.strftime("%Y-%m"),
+                    "person": edit_person
+                    if edit_scope in {"Pessoa", "Pessoa + categoria"}
+                    else None,
+                    "macro": edit_category.macro if edit_category else None,
+                    "micro": edit_category.micro if edit_category else None,
+                    "amount_minor_units": edit_amount,
+                    "active": edit_active,
+                    "expected_updated_at": selected["updated_at"],
+                    "confirmed": True,
+                },
+            )
+            _show_action_result(response, "Orçamento atualizado.")
+
+
+def format_minor_input(amount_minor_units: int) -> str:
+    whole, cents = divmod(amount_minor_units, 100)
+    return f"{whole},{cents:02d}"
 
 
 def _person_label(person: str) -> str:

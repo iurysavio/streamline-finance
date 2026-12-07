@@ -2,7 +2,7 @@
 
 ## Estado
 
-Sprints 9 e 10 aceitas explicitamente pelo usuário. **Sprint 10 concluída** e checkpoint pronto para a Sprint 11.
+Sprints 9 e 10 aceitas explicitamente pelo usuário. **Sprint 10 concluída**; Sprint 11 — Orçamentos autorizada e em implementação na branch `feat/monthly-budgets`.
 
 ## Objetivo e decisões
 

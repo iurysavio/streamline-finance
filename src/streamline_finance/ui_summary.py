@@ -59,6 +59,14 @@ class CashMovementSummary:
     transfers_out_minor_units: int
 
 
+@dataclass(frozen=True, slots=True)
+class BudgetActual:
+    amount_minor_units: int
+    pending_count: int
+    unallocated_minor_units: int
+    by_category: dict[tuple[str, str], int]
+
+
 def purchase_view_transactions(
     transactions: Iterable[StoredTransaction | Transaction],
 ) -> tuple[StoredTransaction | Transaction, ...]:
@@ -119,6 +127,70 @@ def summarize_cash_movements(
             elif amount < 0:
                 transfers_out += -amount
     return CashMovementSummary(income, transfers_in, transfers_out)
+
+
+def budget_actual(
+    transactions: Iterable[StoredTransaction | Transaction],
+    *,
+    month: str,
+    view: str,
+    person: str | None = None,
+    macro: str | None = None,
+    micro: str | None = None,
+) -> BudgetActual:
+    """Calculate confirmed net expenses for a monthly budget scope in cents."""
+    if len(month) != 7 or month[4] != "-" or not month[:4].isdigit() or not month[5:].isdigit():
+        raise ValueError("month must use YYYY-MM format")
+    date.fromisoformat(f"{month}-01")
+    if view not in {"purchase", "cash"}:
+        raise ValueError("budget view must be purchase or cash")
+    if (macro is None) != (micro is None):
+        raise ValueError("budget category needs both macro and micro")
+    history = tuple(transactions)
+    actual_rows = (
+        purchase_view_transactions(history)
+        if view == "purchase"
+        else cash_flow_transactions(history)
+    )
+    total = unallocated = pending_count = 0
+    by_category: dict[tuple[str, str], int] = defaultdict(int)
+    for row in actual_rows:
+        if (
+            row.movement_type is not MovementType.EXPENSE
+            or _report_date(row).strftime("%Y-%m") != month
+        ):
+            continue
+        if person is not None and row.person.value != person:
+            continue
+        amount = (
+            row.amount_minor_units if isinstance(row, StoredTransaction) else row.amount.minor_units
+        )
+        category_key = (
+            (row.category.macro, row.category.micro)
+            if row.category
+            else ("Sem categoria", "Revisar")
+        )
+        if category_key == ("Fatura", "Pagamento não distribuído"):
+            if macro is None:
+                total -= amount
+                unallocated -= amount
+                by_category[category_key] -= amount
+            continue
+        if macro is not None and category_key != (macro, micro):
+            continue
+        total -= amount
+        by_category[category_key] -= amount
+    pending_rows = purchase_view_transactions(history) if view == "purchase" else history
+    for row in pending_rows:
+        if row.movement_type is not MovementType.PENDING:
+            continue
+        if view == "cash" and row.source_kind is not SourceKind.BANK_ACCOUNT:
+            continue
+        if _report_date(row).strftime("%Y-%m") != month:
+            continue
+        if person is None or row.person.value == person:
+            pending_count += 1
+    return BudgetActual(total, pending_count, unallocated, dict(by_category))
 
 
 def cash_flow_transactions(
